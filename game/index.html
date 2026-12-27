@@ -38,8 +38,12 @@
       <button id="arena-new" class="btn primary">New duel</button>
       <button id="arena-random" class="btn" title="Random seed">🎲 Seed</button>
       <span class="spacer"></span>
-      <span class="chip" id="arena-seed-chip"></span>
-      <span class="chip mono" id="arena-hash-chip"></span>
+      <span class="hint">Same seed + same bots = identical duel, hash-verified.</span>
+    </div>
+
+    <div class="duel-banner">
+      <div class="duel-banner-cell"><span class="rb-label">SEED</span><span class="db-value" id="arena-seed-big"></span></div>
+      <div class="duel-banner-cell"><span class="rb-label">LOG HASH</span><span class="db-value mono" id="arena-hash-big"></span></div>
     </div>
 
     <div class="score-race" id="score-race" aria-label="Score race"></div>

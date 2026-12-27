@@ -180,8 +180,8 @@ function renderArena() {
   const { log, botA, botB, position, revealed } = arena;
   const s = stateAt(log, position);
   const names = [botA.name, botB.name];
-  $('arena-seed-chip').innerHTML = `seed <b>${esc(log.seed)}</b>`;
-  $('arena-hash-chip').innerHTML = `log #<b>${log.hash}</b>`;
+  $('arena-seed-big').textContent = log.seed;
+  $('arena-hash-big').textContent = `#${log.hash}`;
 
   const shownTotals = revealed || s.finished ? s.totals
     : stateAt(log, Math.max(0, position - 1)).totals.map((t, seat) =>
@@ -417,7 +417,7 @@ function renderMatrix() {
       ${bots.map((colBot, j) => i === j ? '<td class="matrix-self">—</td>'
         : `<td class="${matrix[i][j].wins > matrix[j][i].wins ? 'matrix-win' : matrix[i][j].wins < matrix[j][i].wins ? 'matrix-lose' : ''}" title="${esc(rowBot.name)} vs ${esc(colBot.name)}: ${matrix[i][j].wins}W ${matrix[i][j].draws}D ${matrix[j][i].wins}L, score diff ${matrix[i][j].scoreDiff >= 0 ? '+' : ''}${matrix[i][j].scoreDiff}">${matrix[i][j].wins}</td>`).join('')}
     </tr>`).join('')}</tbody></table>
-    <p class="hint">Each cell: duels won against that opponent over the league seeds. Hover for W/D/L and score difference.</p>`;
+    <p class="hint">Each cell: duels won vs that opponent. Hover for W/D/L + score diff.</p>`;
 }
 
 // ---------- Version compare ----------
