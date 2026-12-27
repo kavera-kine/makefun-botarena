@@ -1,0 +1,6 @@
+[
+  { "name": "1-live-duel.jpg", "query": "?screen=arena&seed=seed-42&a=taktik&b=marge&at=11" },
+  { "name": "2-replay.jpg", "query": "?screen=replay&seed=seed-42&a=taktik&b=marge&at=36" },
+  { "name": "3-leaderboard.jpg", "query": "?screen=leaderboard" },
+  { "name": "4-version-compare.jpg", "query": "?screen=compare" }
+]
