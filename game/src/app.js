@@ -10,6 +10,9 @@ import {
   scoreSeries, validateCustomBotFunction, testCustomBotAgainstField, validateDuelLog,
 } from './bot-analysis-and-log-validation.js';
 import { findBestFork, ruleCheckLog } from './counterfactual-and-rule-checks.js';
+import {
+  oracleGradeEvent, regretSummary, leagueRegret, advisorForEvent,
+} from './oracle-regret-advisor.js';
 
 const $ = (id) => document.getElementById(id);
 const bots = [...REFERENCE_BOTS];
@@ -125,18 +128,38 @@ function priceRulerHTML(event, botA, botB, revealed) {
   <div class="ruler-legend"><span class="invalid-key">■ at/below cost = invalid</span><span class="valid-key">■ valid bid zone</span><span>lowest valid bid wins</span></div>`;
 }
 
-// One-bid counterfactual strip: the fork that flips (or most swings) the duel.
-function forkStripHTML(log, botA, botB) {
+// One-bid counterfactual strip: the fork that flips (or most swings) the duel,
+// plus the oracle regret grades for the current order and the whole duel.
+function oracleLineHTML(log, botA, botB, event, leg) {
+  const names = [botA.name, botB.name];
+  const summary = regretSummary(log);
+  let current = '';
+  if (event) {
+    const grades = oracleGradeEvent(event, leg);
+    const advisor = advisorForEvent(event, 0, leg).recommended;
+    current = ` Order ${event.index + 1} grades: ` + grades.map((g, i) =>
+      `<b>${esc(names[i])} ${g.grade}</b> (regret ${g.regret}${g.optimalBid !== null ? `, oracle bid ${g.optimalBid}` : ''})`).join(' · ') +
+      (advisor.bid !== null
+        ? ` · EV advisor for ${esc(names[0])}: bid <b>${advisor.bid}</b>, P(win) ${Math.round(advisor.pWin * 100)}%, EV ${advisor.ev >= 0 ? '+' : ''}${advisor.ev.toFixed(1)}`
+        : ` · EV advisor for ${esc(names[0])}: pass`);
+  }
+  return `<span class="oracle-line"><b>ORACLE REGRET</b> (hindsight, cheapest winning bid): ` +
+    summary.map((r, i) => `${esc(names[i])} <b>${r.average.toFixed(2)}/order</b> · ${r.grades.A}×A`).join(' vs ') +
+    `.${current}</span>`;
+}
+
+function forkStripHTML(log, botA, botB, event, leg) {
   const fork = findBestFork(log, botA, botB);
   const check = ruleCheckLog(log);
   const badge = `<span class="rule-badge">✓ RULE CHECK ${check.passed}/${check.total} orders</span>`;
-  if (!fork) return `${badge}<span class="fork-text">No single bid change alters this duel — it was decided by accumulation.</span>`;
+  const oracle = oracleLineHTML(log, botA, botB, event, leg);
+  if (!fork) return `${badge}<span class="fork-text">No single bid change alters this duel — it was decided by accumulation.</span>${oracle}`;
   const names = [botA.name, botB.name];
   const toText = fork.toBid === null ? 'passes' : `bids ${fork.toBid}`;
   const fromText = fork.fromBid === null ? 'passed' : `bid ${fork.fromBid}`;
   return `${badge}<span class="fork-text"><b>WHAT-IF:</b> ${esc(names[fork.bot])} ${toText} on leg ${fork.leg + 1} order ${fork.index + 1} (was: ${fromText})
     → final ${log.totals[0]}–${log.totals[1]} becomes <b>${fork.totals[0]}–${fork.totals[1]}</b>${fork.flips ? ` — <b>${esc(names[fork.winner])} wins instead</b>` : ''}.
-    One bid can change the duel.</span>`;
+    One bid can change the duel.</span>${oracle}`;
 }
 
 function orderCardHTML(event, legLabel) {
@@ -150,7 +173,7 @@ function orderCardHTML(event, legLabel) {
       <span class="cost">· cost ${event.cost} pts</span> · <span class="heat">${heat}</span></div>`;
 }
 
-function bidCardHTML(bot, event, seat, revealed) {
+function bidCardHTML(bot, event, seat, revealed, leg = 0) {
   if (!revealed) {
     return `<div class="bid-who">${esc(bot.name)}</div><div class="bid-value sealed">•••</div><div class="bid-note">🔒 bid sealed</div>`;
   }
@@ -163,19 +186,20 @@ function bidCardHTML(bot, event, seat, revealed) {
       : won
         ? `🏆 wins · profit +${event.profit}`
         : 'valid, outbid';
-  return `<div class="bid-who">${esc(bot.name)}</div>
+  const grade = oracleGradeEvent(event, leg)[seat];
+  return `<div class="bid-who">${esc(bot.name)} <span class="grade-chip grade-${grade.grade}" title="Oracle regret grade: regret ${grade.regret}${grade.optimalBid !== null ? `, cheapest winning bid ${grade.optimalBid}` : ', no winning bid existed'}">${grade.grade}</span></div>
     <div class="bid-value">${bid === null || bid === undefined ? '—' : bid}</div>
-    <div class="bid-note ${won ? 'profit' : ''}">${note}</div>
+    <div class="bid-note ${won ? 'profit' : ''}">${note} · regret ${grade.regret}</div>
     ${won ? `<div class="profit-pop">+${event.profit}</div>` : ''}`;
 }
 
-function paintBid(el, bot, event, seat, revealed) {
+function paintBid(el, bot, event, seat, revealed, leg = 0) {
   el.style.setProperty('--bot', bot.color ?? '#4dd8ff');
   el.className = 'bid-card' + (revealed ? ' revealed' : '') +
     (revealed && event.winnerSeat === seat ? ' won' : '') +
     (revealed && event.winnerSeat !== -1 && event.winnerSeat !== seat ? ' lost' : '') +
     (revealed && !event.valid[seat] && event.bids[seat] !== null && event.bids[seat] !== undefined ? ' invalid' : '');
-  el.innerHTML = bidCardHTML(bot, event, seat, revealed);
+  el.innerHTML = bidCardHTML(bot, event, seat, revealed, leg);
 }
 
 // Duel state at a flattened position: 0..59 walk leg 1 then leg 2, 60 = final.
@@ -307,8 +331,8 @@ function renderArena() {
       ? `Leg 1 · ${botA.name} holds seat priority`
       : `Leg 2 · seats swapped · ${botB.name} holds seat priority`;
   $('order-card').innerHTML = orderCardHTML(s.event, `Leg ${s.leg + 1}`);
-  paintBid($('bid-a'), botA, s.event, 0, revealed || s.finished);
-  paintBid($('bid-b'), botB, s.event, 1, revealed || s.finished);
+  paintBid($('bid-a'), botA, s.event, 0, revealed || s.finished, s.leg);
+  paintBid($('bid-b'), botB, s.event, 1, revealed || s.finished, s.leg);
   $('arena-explain').textContent = s.finished
     ? `Final: ${botA.name} ${log.totals[0]} pts (${log.ordersWon[0]} orders) · ${botB.name} ${log.totals[1]} pts (${log.ordersWon[1]} orders). Open Replay with seed “${log.seed}” to walk the identical log #${log.hash} order by order.`
     : revealed
@@ -340,7 +364,7 @@ function renderArena() {
   $('momentum-chart').innerHTML = scoreChartSVG(log, botA, botB, cursor);
   $('momentum-note').textContent = `${botA.name} vs ${botB.name} · score after every order`;
   $('price-ruler').innerHTML = priceRulerHTML(s.event, botA, botB, revealed || s.finished);
-  $('fork-strip').innerHTML = forkStripHTML(log, botA, botB);
+  $('fork-strip').innerHTML = forkStripHTML(log, botA, botB, s.event, s.leg);
 }
 
 function stepArena() {
@@ -415,16 +439,22 @@ function renderReplay() {
     ? `Leg 1 · ${botA.name} holds seat priority`
     : `Leg 2 · seats swapped · ${botB.name} holds seat priority`;
   $('replay-order').innerHTML = orderCardHTML(s.event, `Leg ${s.leg + 1}`);
-  paintBid($('replay-bid-a'), botA, s.event, 0, true);
-  paintBid($('replay-bid-b'), botB, s.event, 1, true);
+  paintBid($('replay-bid-a'), botA, s.event, 0, true, s.leg);
+  paintBid($('replay-bid-b'), botB, s.event, 1, true, s.leg);
   $('replay-explain').textContent = explainEvent(s.event, names) + counterfactualLine(s.event, names);
   $('replay-ruler').innerHTML = priceRulerHTML(s.event, botA, botB, true);
-  $('replay-fork').innerHTML = forkStripHTML(log, botA, botB);
+  $('replay-fork').innerHTML = forkStripHTML(log, botA, botB, s.event, s.leg);
   $('replay-progress').textContent = `Order ${position + 1} / 60 · leg ${s.leg + 1}, order ${s.index + 1} of 30 · running score ${s.totals[0]}–${s.totals[1]}`;
   $('replay-slider').value = position;
   $('replay-chart').innerHTML = scoreChartSVG(log, botA, botB, position + 1);
   $('replay-why').textContent = explainEvent(s.event, names) + counterfactualLine(s.event, names);
   $('replay-causal').innerHTML = causalHTML(s.event, names);
+  const grades = oracleGradeEvent(s.event, s.leg);
+  const summary = regretSummary(log);
+  const advisor = advisorForEvent(s.event, 0, s.leg);
+  $('replay-oracle').innerHTML =
+    grades.map((g, i) => `<div class="causal-row"><span>${esc(names[i])}</span><b class="grade-${g.grade}">${g.grade}</b><span>regret ${g.regret} · ${g.optimalBid === null ? 'no winning bid existed' : `oracle bid ${g.optimalBid}`} · duel avg ${summary[i].average.toFixed(2)}/order, ${summary[i].grades.A}×A of 60</span></div>`).join('') +
+    `<div class="causal-foot">EV advisor (${esc(advisor.model)}): ${esc(names[0])} ${advisor.recommended.bid === null ? 'pass' : `bid <b>${advisor.recommended.bid}</b>, P(win) ${Math.round(advisor.recommended.pWin * 100)}%, EV ${advisor.recommended.ev >= 0 ? '+' : ''}${advisor.recommended.ev.toFixed(1)}`}.</div>`;
   $('replay-determinism').innerHTML =
     `Seed <b>${esc(log.seed)}</b> + ${esc(botA.name)} vs ${esc(botB.name)} always rebuilds this exact log, hash <b>#${log.hash}</b>. ` +
     `Final score ${log.totals[0]} – ${log.totals[1]}${log.winner === -1 ? ' (draw)' : `, ${esc(names[log.winner])} wins`}.` +
@@ -457,15 +487,16 @@ function renderLeague(selectedBotId) {
     else { matrix[i][j].draws++; matrix[j][i].draws++; }
   }
   const elo = eloRatings(bots, duels);
+  const regret = leagueRegret(bots, duels);
   const playoff = runPlayoff(rows.slice(0, 4).map((r) => r.bot), seedsNamed('playoff', 12));
-  leagueState = { rows, duels, profiles, matrix, count, elo, playoff };
+  leagueState = { rows, duels, profiles, matrix, count, elo, playoff, regret };
   $('league-scale').textContent =
-    `${bots.length} bots · ${duels.length} duels · ${(duels.length * 60).toLocaleString('en-US')} orders · Elo + top-4 playoff`;
+    `${bots.length} bots · ${duels.length.toLocaleString('en-US')} duels · ${(duels.length * 60).toLocaleString('en-US')} orders oracle-graded · Elo + top-4 playoff`;
   const maxPoints = Math.max(1, ...rows.map((r) => r.points));
   const medals = ['🥇', '🥈', '🥉'];
   $('league-table').innerHTML = `
     <table class="league"><thead><tr>
-      <th>Bot</th><th>Played</th><th>W</th><th>D</th><th>L</th><th>Form</th><th>Streak</th><th>Points</th><th></th><th>Elo</th><th>Avg score</th><th>Diff</th>
+      <th>Bot</th><th>Played</th><th>W</th><th>D</th><th>L</th><th>Form</th><th>Streak</th><th>Points</th><th></th><th>Elo</th><th>Avg score</th><th>Regret/order</th>
     </tr></thead><tbody>
     ${rows.map((r, i) => {
       const f = formAndStreak(r.bot.id, duels);
@@ -478,15 +509,15 @@ function renderLeague(selectedBotId) {
       <td><div class="pts-bar"><div class="pts-fill" style="width:${(r.points / maxPoints) * 100}%;background:${r.bot.color}"></div></div></td>
       <td><b>${Math.round(leagueState.elo.get(r.bot.id) ?? 1500)}</b></td>
       <td>${r.averageScore.toFixed(1)}</td>
-      <td>${r.scoreFor - r.scoreAgainst >= 0 ? '+' : ''}${r.scoreFor - r.scoreAgainst}</td>
+      <td title="Oracle regret: points left on the table per order, ${leagueState.regret.get(r.bot.id).grades.A} grade-A orders, score diff ${r.scoreFor - r.scoreAgainst >= 0 ? '+' : ''}${r.scoreFor - r.scoreAgainst}"><b>${leagueState.regret.get(r.bot.id).average.toFixed(2)}</b></td>
     </tr>`;
     }).join('')}
     </tbody></table>`;
   $('league-table').querySelectorAll('.league-row').forEach((row) =>
-    row.addEventListener('click', () => renderBotDetail(row.dataset.bot)));
+    row.addEventListener('click', () => { renderBotDetail(row.dataset.bot); renderMatrix(row.dataset.bot); }));
   $('league-note').textContent =
     `${duels.length} duels (${bots.length} bots, every pair, ${count} seeds league-1…league-${count}), each played in both seat orders. ` +
-    `Profiles and Elo are measured from these same duels. Re-running gives the identical table.`;
+    `Profiles, Elo and oracle regret are measured from these same duels. Re-running gives the identical table.`;
   const po = leagueState.playoff;
   const seriesText = (m, label) =>
     `<span class="playoff-match"><b>${label}</b> ${esc(m.botA.name)} ${m.scoreA}–${m.scoreB} ${esc(m.botB.name)} → <b style="color:${m.winner.color}">${esc(m.winner.name)}</b></span>`;
@@ -496,7 +527,7 @@ function renderLeague(selectedBotId) {
     seriesText(po.final, 'Final') +
     `<span class="playoff-champion">Champion: <b style="color:${po.champion.color}">${esc(po.champion.glyph ?? '')} ${esc(po.champion.name)}</b> · 12 seeds per series</span>`;
   renderBotDetail(selectedBotId ?? rows[0].bot.id);
-  renderMatrix();
+  renderMatrix(selectedBotId ?? rows[0].bot.id);
 }
 
 function renderBotDetail(botId) {
@@ -515,9 +546,9 @@ function renderBotDetail(botId) {
       ${stat('margin kept', `${Math.round(p.marginShare * 100)}%`)}
       ${stat('pts / capacity', p.profitPerCapacity.toFixed(2))}
       ${stat('capacity stranded', p.averageStranded.toFixed(1))}
-      ${stat('thin passes', `${p.passRate}%`)}
+      ${stat('oracle regret/order', leagueState.regret.get(botId).average.toFixed(2))}
     </div>
-    <p class="hint">Measured over ${p.duels} league duels, same seeds as the table. ${esc(bot.name)} wins by ${p.marginShare > 0.35 ? 'keeping margin and letting thin orders go' : p.bidRate > 70 ? 'bidding often and converting capacity into volume' : 'selective timing'}; it strands ${p.averageStranded.toFixed(1)} capacity per leg on average.</p>` : '<p class="hint">Custom bot: profile it from the Developer tab test.</p>'}
+    <p class="hint">Measured over ${p.duels} league duels, same seeds as the table. ${esc(bot.name)} wins by ${p.marginShare > 0.35 ? 'keeping margin and letting thin orders go' : p.bidRate > 70 ? 'bidding often and converting capacity into volume' : 'selective timing'}; it strands ${p.averageStranded.toFixed(1)} capacity per leg and leaves ${leagueState.regret.get(botId).average.toFixed(2)} regret points per order (${leagueState.regret.get(botId).grades.A} grade-A orders).</p>` : '<p class="hint">Custom bot: profile it from the Developer tab test.</p>'}
     ${lastDuel ? `<button class="btn small" id="detail-replay">↺ Replay its last league duel (seed ${esc(lastDuel.seed)}, ${esc(lastDuel.bots[0].name)} vs ${esc(lastDuel.bots[1].name)}, ${lastDuel.totals[0]}–${lastDuel.totals[1]})</button>` : ''}`;
   $('detail-replay')?.addEventListener('click', () => {
     $('replay-a').value = lastDuel.bots[0].id;
@@ -529,11 +560,18 @@ function renderBotDetail(botId) {
   });
 }
 
-function renderMatrix() {
+function renderMatrix(selectedBotId) {
   if (!leagueState) return;
   const { matrix } = leagueState;
+  const sel = Math.max(0, bots.findIndex((b) => b.id === selectedBotId));
+  const selBot = bots[sel];
   $('matrix-card').innerHTML = `
-    <h3>Head-to-head wins (row beats column)</h3>
+    <h3>${esc(selBot.glyph ?? '')} ${esc(selBot.name)} head-to-head vs the field (wins–draws–losses)</h3>
+    <div class="h2h-strip">${bots.map((opp, j) => j === sel ? '' :
+      `<span class="h2h-chip ${matrix[sel][j].wins > matrix[j][sel].wins ? 'win' : matrix[sel][j].wins < matrix[j][sel].wins ? 'lose' : ''}" title="score diff ${matrix[sel][j].scoreDiff >= 0 ? '+' : ''}${matrix[sel][j].scoreDiff}">
+        <b style="color:${opp.color}">${esc(opp.glyph ?? '')} ${esc(opp.name)}</b> ${matrix[sel][j].wins}–${matrix[sel][j].draws}–${matrix[j][sel].wins}</span>`).join('')}
+    </div>
+    <h3 class="matrix-full-title">Full head-to-head wins (row beats column)</h3>
     <table class="matrix"><thead><tr><th></th>${bots.map((b) => `<th style="color:${b.color}">${esc(b.glyph ?? '')}</th>`).join('')}</tr></thead>
     <tbody>${bots.map((rowBot, i) => `<tr><th style="color:${rowBot.color}">${esc(rowBot.glyph ?? '')} ${esc(rowBot.name)}</th>
       ${bots.map((colBot, j) => i === j ? '<td class="matrix-self">—</td>'
@@ -553,7 +591,9 @@ function renderCompare() {
   const avgX = result.totals.xScore / duelsEach;
   const avgY = result.totals.yScore / duelsEach;
   const delta = avgY - avgX;
-  const winnerName = Math.abs(delta) < 0.05 ? 'Dead even'
+  const winnerName = result.totals.yWins !== result.totals.xWins
+    ? `${result.totals.yWins > result.totals.xWins ? pair.y.name : pair.x.name} wins more duels (${Math.max(result.totals.yWins, result.totals.xWins)} vs ${Math.min(result.totals.yWins, result.totals.xWins)})${Math.abs(delta) >= 0.05 ? `, ${delta > 0 ? pair.y.name : pair.x.name} scores more points` : ''}`
+    : Math.abs(delta) < 0.05 ? 'Dead even'
     : delta > 0 ? `${pair.y.name} is the upgrade (+${delta.toFixed(1)} pts/duel)`
     : `${pair.x.name} still scores more (${delta.toFixed(1)} pts/duel)`;
   const changedAll = result.perOpponent.flatMap((row) =>
@@ -566,6 +606,16 @@ function renderCompare() {
   const flipsToY = changedAll.filter((c) => c.winnerX !== 0 && c.winnerY === 0).length;
   const flipsFromY = changedAll.filter((c) => c.winnerX === 0 && c.winnerY !== 0).length;
   const maxAvg = Math.max(avgX, avgY, 1);
+  const regretOf = (version) => {
+    let total = 0, orders = 0;
+    for (const opponent of opponents) for (const seed of seeds) {
+      total += regretSummary(runDuel(seed, version, opponent))[0].total;
+      orders += 60;
+    }
+    return { total, average: total / orders, orders };
+  };
+  const regretX = regretOf(pair.x), regretY = regretOf(pair.y);
+  const regretSaved = regretX.total - regretY.total;
   const versionCard = (v, total, wins, avg) => `
     <div class="version-card" style="--bot:${v.color}"><h3>${esc(v.glyph ?? '')} ${esc(v.name)}</h3>
       <div class="big">${total}</div><div class="hint">total pts · ${wins} duel wins / ${duelsEach}</div>
@@ -595,7 +645,8 @@ function renderCompare() {
       </tr>`).join('')}</tbody></table>
       ${changed.length > 40 ? `<p class="hint">Showing the 40 biggest swings of ${changed.length} changed orders.</p>` : ''}
     </div>
-    <div class="dev-strip"><code>bid(state) → integer | null</code><span>Developer tab: copy a bot, validate it against probe states, field-test it over 12 seeds, export/import duel-log JSON with full re-validation.</span><code>state: { orderSize, priceCeiling, cost, ownCapacity, ordersLeft }</code></div>`;
+    <div class="regret-strip"><b>ORACLE REGRET</b><span>${esc(pair.x.name)} <b>${regretX.average.toFixed(2)}/order</b> → ${esc(pair.y.name)} <b>${regretY.average.toFixed(2)}/order</b> · ${regretSaved >= 0 ? `regret saved <b>${regretSaved}</b> pts` : `regret added <b>${-regretSaved}</b> pts`} over ${regretX.orders.toLocaleString('en-US')} oracle-graded orders (hindsight cheapest winning bid).</span></div>
+    <div class="dev-strip"><code>bid(state) → integer | null</code><span>Developer tab: copy a bot, validate it against probe states, field-test it over 12 seeds, export/import duel-log JSON with full re-validation, oracle regret grades + EV advisor.</span><code>state: { orderSize, priceCeiling, cost, ownCapacity, ordersLeft }</code></div>`;
 }
 
 // ---------- Developer ----------
@@ -613,6 +664,19 @@ const EXAMPLE_BOTS = {
   const perOrder = state.ownCapacity / Math.max(1, state.ordersLeft);
   const share = perOrder < 0.8 ? 0.55 : perOrder < 1.4 ? 0.3 : 0.12;
   return state.cost + Math.max(1, Math.round(headroom * share));
+}`,
+  advisor: `function bid(state) {
+  // EV advisor bot: price every legal bid against a rival model
+  // (25% pass, else uniform valid bid), net of capacity value.
+  const { cost, priceCeiling: ceil, orderSize: size } = state;
+  if (ceil <= cost || state.ownCapacity < size) return null;
+  let best = null, bestEv = 0;
+  for (let bid = cost + 1; bid <= ceil; bid++) {
+    const pWin = 0.25 + 0.75 * ((ceil - bid) / (ceil - cost));
+    const ev = pWin * (bid - cost - 2.2 * size);
+    if (ev > bestEv) { bestEv = ev; best = bid; }
+  }
+  return best;
 }`,
   sniper: `function bid(state) {
   // Endgame sniper: quiet early, spend everything late.

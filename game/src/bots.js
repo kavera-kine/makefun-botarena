@@ -1,4 +1,4 @@
-// BotArena reference bots: six deterministic strategies plus versioned variants.
+// BotArena reference bots: twelve deterministic strategies plus versioned variants.
 // A bot is { id, name, tagline, color, glyph, create(seed) -> bid(state) }.
 // bid(state) returns an integer bid or null to pass; state is the visible
 // state from engine.js (order size, price ceiling, own capacity, orders left).
@@ -84,23 +84,25 @@ export function makeTaktik(version) {
 }
 export const taktikBot = { ...makeTaktik(2), id: 'taktik' };
 
-/** Zufall-fix: seeded pseudo-random bids; same seed, same chaos, every replay. */
+/** Zufall-fix: the seeded baseline. Random share of headroom, honestly
+ * labelled: every other bot has to beat this floor to earn its place. */
 export const zufallBot = {
   id: 'zufall-fix',
-  strategy: 'Seeded random share of headroom, 18% pass rate.',
-  weakness: 'No memory of scarcity; variance cuts both ways.',
+  strategy: 'Seeded baseline: random 5-45% share on dense-enough orders, 5% pass.',
+  weakness: 'No scarcity model; it is the floor the field must beat.',
   name: 'Zufall-fix',
-  tagline: 'Seeded pseudo-random bids. Chaotic, but perfectly replayable.',
+  tagline: 'Seeded random baseline — the floor every strategy must beat.',
   color: '#b18cff',
   glyph: '?',
   create(seed) {
     const rng = makeRng(`zufall:${seed}`);
     return (state) => {
       const roll = rng();
-      if (roll < 0.18) return null;
+      if (roll < 0.05) return null;
       const headroom = state.priceCeiling - state.cost;
-      if (headroom < 1) return null;
-      return clampBid(state.cost + 1 + Math.floor(rng() * headroom), state);
+      if (headroom < 2 || headroom / state.orderSize < 1.4) return null;
+      const share = 0.05 + rng() * 0.4;
+      return clampBid(state.cost + Math.max(1, Math.round(headroom * share)), state);
     };
   },
 };
@@ -194,13 +196,160 @@ export const sniperBot = {
   },
 };
 
+
+/**
+ * Orakel: exact dynamic programming over (capacity, orders left). The value
+ * table V[cap][left] is the expected future profit under the known order
+ * distribution (size 1-5, ceiling 8-28) and a stated conservative rival
+ * model (2% pass, valid bids skewed low, ties split). Each bid maximises
+ * immediate expected profit minus the DP value of the capacity it consumes.
+ * The table is built once, lazily, and shared by every duel.
+ */
+let orakelTable = null;
+function buildOrakelTable() {
+  const MAX_CAP = 24, MAX_LEFT = 30;
+  const pWin = (bid, cost, ceiling) => {
+    const span = ceiling - cost;
+    return span <= 0 ? 0 : 0.02 + 0.98 * Math.pow((ceiling - bid + 0.5) / span, 3.5);
+  };
+  const V = Array.from({ length: MAX_CAP + 1 }, () => new Float64Array(MAX_LEFT + 1));
+  for (let left = 1; left <= MAX_LEFT; left++) {
+    for (let cap = 0; cap <= MAX_CAP; cap++) {
+      let total = 0;
+      for (let size = 1; size <= 5; size++) {
+        const cost = 3 * size;
+        for (let ceiling = 8; ceiling <= 28; ceiling++) {
+          const passValue = V[cap][left - 1];
+          let best = passValue;
+          if (cap >= size && ceiling > cost) {
+            const capValue = V[cap][left - 1] - V[cap - size][left - 1];
+            for (let bid = cost + 1; bid <= ceiling; bid++) {
+              const ev = passValue + pWin(bid, cost, ceiling) * (bid - cost - capValue);
+              if (ev > best) best = ev;
+            }
+          }
+          total += best;
+        }
+      }
+      V[cap][left] = total / (5 * 21);
+    }
+  }
+  return { V, pWin };
+}
+export const orakelBot = {
+  id: 'orakel',
+  strategy: 'Exact DP over capacity x orders left; bid = argmax EV minus capacity value.',
+  weakness: 'Rival model is an average; a known opponent can be exploited harder.',
+  name: 'Orakel',
+  tagline: 'Exact dynamic programming: every bid priced against future orders.',
+  color: '#f7d154',
+  glyph: 'Ω',
+  create() {
+    if (!orakelTable) orakelTable = buildOrakelTable();
+    const { V, pWin } = orakelTable;
+    return (state) => {
+      const { cost, priceCeiling: ceiling, orderSize: size, ownCapacity: cap, ordersLeft: left } = state;
+      if (ceiling <= cost || cap < size) return null;
+      const capValue = V[cap][left - 1] - V[cap - size][left - 1];
+      let bestBid = null, bestGain = 0.02; // pass unless a bid clearly pays
+      for (let bid = cost + 1; bid <= ceiling; bid++) {
+        const gain = pWin(bid, cost, ceiling) * (bid - cost - capValue);
+        if (gain > bestGain) { bestGain = gain; bestBid = bid; }
+      }
+      return bestBid === null ? null : clampBid(bestBid, state);
+    };
+  },
+};
+
+/**
+ * Adapt: feedback controller. It cannot see the rival, but it can see its
+ * own capacity drop when it wins. Winning raises the margin share (it was
+ * bidding too cheap), losing a placed bid shades it down. The share is
+ * clamped so it can neither freeze nor give orders away.
+ */
+export const adaptBot = {
+  id: 'adapt',
+  strategy: 'Feedback loop: win -> raise margin share, lose -> shade down.',
+  weakness: 'Learns slowly; a short duel can end before it converges.',
+  name: 'Adapt',
+  tagline: 'Learns from its own wins and losses, order by order.',
+  color: '#2ee6a8',
+  glyph: '↻',
+  create() {
+    let share = 0.32, prevCapacity = null, prevBid = null;
+    return (state) => {
+      if (prevCapacity !== null && prevBid !== null) {
+        const won = state.ownCapacity < prevCapacity;
+        share = Math.min(0.6, Math.max(0.06, share + (won ? 0.045 : -0.055)));
+      }
+      prevCapacity = state.ownCapacity;
+      const headroom = state.priceCeiling - state.cost;
+      if (headroom < 1 || (state.ordersLeft > 6 && headroom / state.orderSize < 1.1)) {
+        prevBid = null;
+        return null;
+      }
+      const endgame = state.ordersLeft <= 5;
+      prevBid = clampBid(state.cost + Math.max(1, Math.round(headroom * (endgame ? 0.07 : share))), state);
+      return prevBid;
+    };
+  },
+};
+
+/** Density: small-order specialist. Capacity is spent where profit per
+ * unit is densest; big thin orders are left for everyone else. */
+export const densityBot = {
+  id: 'density',
+  strategy: 'Only dense orders: small size or fat headroom per unit.',
+  weakness: 'A run of big fat orders goes to rivals while it waits.',
+  name: 'Density',
+  tagline: 'Small-order specialist: profit per capacity unit or nothing.',
+  color: '#9be15d',
+  glyph: '▦',
+  create() {
+    return (state) => {
+      const headroom = state.priceCeiling - state.cost;
+      if (headroom < 1) return null;
+      const density = headroom / state.orderSize;
+      const endgame = state.ordersLeft <= 6;
+      if (!endgame && density < (state.orderSize <= 2 ? 1.6 : 3.1)) return null;
+      const share = endgame ? 0.08 : density >= 4 ? 0.3 : 0.18;
+      return clampBid(state.cost + Math.max(1, Math.round(headroom * share)), state);
+    };
+  },
+};
+
+/** Tempo: pace keeper. Capacity should drain evenly over 30 orders; ahead
+ * of pace it shades bids down to spend, behind pace it holds margin. */
+export const tempoBot = {
+  id: 'tempo',
+  strategy: 'Keep capacity drain on schedule: surplus shades, deficit holds.',
+  weakness: 'Even pace ignores order quality spikes.',
+  name: 'Tempo',
+  tagline: 'Paces capacity evenly across all 30 orders.',
+  color: '#6ea8ff',
+  glyph: '◷',
+  create() {
+    return (state) => {
+      const headroom = state.priceCeiling - state.cost;
+      if (headroom < 1) return null;
+      const expected = (24 * state.ordersLeft) / 30;
+      const surplus = state.ownCapacity - expected;
+      if (surplus < -3 && headroom / state.orderSize < 2.4 && state.ordersLeft > 5) return null;
+      const share = Math.min(0.55, Math.max(0.07, 0.36 - surplus * 0.045));
+      return clampBid(state.cost + Math.max(1, Math.round(headroom * share)), state);
+    };
+  },
+};
+
 /** The built-in league roster shown on the leaderboard. */
 export const REFERENCE_BOTS = [
   sprintBot, margeBot, taktikBot, zufallBot, vaultBot, sniperBot, ledgerBot, sableBot,
+  orakelBot, adaptBot, densityBot, tempoBot,
 ];
 
 /** Version pairs offered on the version-comparison screen. */
 export const VERSION_PAIRS = [
+  { label: 'Ledger → Orakel (DP)', x: { ...ledgerBot, name: 'Ledger' }, y: { ...orakelBot, name: 'Orakel' } },
   { label: 'Taktik v1 → v2', x: { ...makeTaktik(1), name: 'Taktik v1' }, y: { ...makeTaktik(2), name: 'Taktik v2' } },
   { label: 'Marge 30% → 45%', x: { ...makeMarge(0.3), name: 'Marge 30%' }, y: { ...makeMarge(0.45), name: 'Marge 45%' } },
   { label: 'Taktik v2 → Sprint', x: { ...makeTaktik(2), name: 'Taktik v2' }, y: { ...sprintBot, name: 'Sprint' } },

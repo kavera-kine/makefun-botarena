@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import {
   ORDERS_PER_DUEL, START_CAPACITY, generateOrders, judgeBid, runDuel, runLeague, compareVersions,
 } from '../game/src/engine.js';
-import { REFERENCE_BOTS, sprintBot, taktikBot, makeTaktik, margeBot, vaultBot, sniperBot, ledgerBot, sableBot } from '../game/src/bots.js';
+import { REFERENCE_BOTS, sprintBot, taktikBot, makeTaktik, margeBot, vaultBot, sniperBot, ledgerBot, sableBot, orakelBot, adaptBot, densityBot, tempoBot, zufallBot } from '../game/src/bots.js';
 import { forkDuelAtBid, findBestFork, ruleCheckLog } from '../game/src/counterfactual-and-rule-checks.js';
 
 test('orders: 30 per duel, sizes 1-5, ceilings 8-28', () => {
@@ -91,9 +91,9 @@ test('a crashing or cheating bot cannot break the duel', () => {
 
 test('league: every pair plays, points and averages are consistent', () => {
   const { rows, duels } = runLeague(REFERENCE_BOTS, ['s1', 's2', 's3']);
-  assert.equal(duels.length, 28 * 3);
+  assert.equal(duels.length, 66 * 3);
   for (const row of rows) {
-    assert.equal(row.played, 21);
+    assert.equal(row.played, 33);
     assert.equal(row.wins + row.draws + row.losses, row.played);
     assert.equal(row.points, row.wins * 3 + row.draws);
     assert.ok(Math.abs(row.averageScore - row.scoreFor / row.played) < 1e-9);
@@ -173,7 +173,7 @@ test('profiles and matrix are measured, consistent, and distinct', () => {
   const ledger = profiles.find((p) => p.bot.id === 'ledger');
   assert.ok(marge.marginShare > sprint.marginShare, 'Marge keeps more margin than Sprint');
   assert.ok(ledger.averageScore > marge.averageScore, 'Ledger shadow pricing out-scores Marge');
-  assert.equal(REFERENCE_BOTS.length, 8, 'eight reference bots');
+  assert.equal(REFERENCE_BOTS.length, 12, 'twelve reference bots');
   const matrix = headToHeadMatrix(REFERENCE_BOTS, seeds);
   for (let i = 0; i < REFERENCE_BOTS.length; i++) {
     for (let j = 0; j < REFERENCE_BOTS.length; j++) {
@@ -271,9 +271,9 @@ test('rule check counts 60/60 and catches tampering', () => {
 test('elo, playoff and league-duel profiles agree with the table', () => {
   const seeds = Array.from({ length: 24 }, (_, i) => `league-${i + 1}`);
   const { rows, duels } = runLeague(REFERENCE_BOTS, seeds);
-  assert.equal(duels.length, 672);
+  assert.equal(duels.length, 1584);
   const elo = eloRatings(REFERENCE_BOTS, duels);
-  assert.equal(elo.size, 8);
+  assert.equal(elo.size, 12);
   assert.ok(elo.get(rows[0].bot.id) > 1500, 'champion Elo above start');
   const profile = profileFromDuels(rows[0].bot, duels);
   assert.equal(profile.averageScore, rows[0].averageScore);
@@ -294,4 +294,116 @@ test('ledger and sable are deterministic and competitive', () => {
     assert.equal(a.hash, b.hash);
     assert.ok(validateDuelLog(a).ok);
   }
+});
+
+// ---- v5: oracle regret grader, EV advisor, 12-bot roster ----
+import {
+  cheapestWinningBid, oracleGradeOrder, oracleGradeEvent, regretSummary,
+  leagueRegret, adviseBid, gradeForRegret,
+} from '../game/src/oracle-regret-advisor.js';
+
+test('oracle grade: cheapest winning bid, overpay and forgone profit', () => {
+  // Leg 1, bot 0 has priority. Rival bid 14 valid: bot 0 wins ties at 14.
+  const tie = { index: 0, size: 2, ceiling: 20, cost: 6, bids: [14, 14], valid: [true, true], winnerSeat: 0, profit: 8, capacityAfter: [22, 24] };
+  assert.equal(cheapestWinningBid(tie, 0, 0), 14);
+  assert.equal(cheapestWinningBid(tie, 1, 0), 13, 'loser needed to undercut');
+  assert.deepEqual(
+    (({ regret, grade, kind }) => ({ regret, grade, kind }))(oracleGradeOrder(tie, 0, 0)),
+    { regret: 0, grade: 'A', kind: 'oracle-win' });
+  const loser = oracleGradeOrder(tie, 1, 0);
+  assert.equal(loser.regret, 7, 'forgone profit 13 - 6');
+  assert.equal(loser.grade, 'F');
+  // Overpay: won at 18 when 12 would have beaten the rival 12 on priority.
+  const over = { ...tie, bids: [18, 12], profit: 12 };
+  assert.equal(oracleGradeOrder(over, 0, 0).regret, 6);
+  assert.equal(oracleGradeOrder(over, 0, 0).kind, 'overpaid');
+  // Unopposed win: cheapest winning bid is cost+1.
+  const solo = { ...tie, bids: [15, null], valid: [true, false], profit: 9 };
+  assert.equal(cheapestWinningBid(solo, 0, 0), 7);
+  assert.equal(oracleGradeOrder(solo, 0, 0).regret, 8);
+  // Passed a winnable order; impossible order grades A with no regret.
+  const passed = { ...tie, bids: [null, 12], valid: [false, true], winnerSeat: 1, profit: 6, capacityAfter: [24, 22] };
+  assert.equal(oracleGradeOrder(passed, 0, 0).kind, 'passed-winnable');
+  assert.equal(oracleGradeOrder(passed, 0, 0).regret, 6);
+  const impossible = { index: 0, size: 5, ceiling: 12, cost: 15, bids: [null, null], valid: [false, false], winnerSeat: -1, profit: 0, capacityAfter: [24, 24] };
+  assert.equal(cheapestWinningBid(impossible, 0, 0), null);
+  assert.equal(oracleGradeOrder(impossible, 0, 0).regret, 0);
+  // No capacity left: cannot have won, no regret.
+  const broke = { ...tie, bids: [null, 14], valid: [false, true], winnerSeat: 1, profit: 8, capacityAfter: [1, 22] };
+  assert.equal(cheapestWinningBid(broke, 0, 0), null);
+  assert.equal(gradeForRegret(0), 'A'); assert.equal(gradeForRegret(1), 'B');
+  assert.equal(gradeForRegret(3), 'C'); assert.equal(gradeForRegret(6), 'D');
+  assert.equal(gradeForRegret(7), 'F');
+});
+
+test('oracle grades are consistent over a whole duel and league', () => {
+  const log = runDuel('arena-278', taktikBot, margeBot);
+  const summary = regretSummary(log);
+  for (const row of summary) {
+    assert.equal(Object.values(row.grades).reduce((a, n) => a + n, 0), 60);
+    assert.ok(Math.abs(row.average - row.total / 60) < 1e-9);
+    assert.ok(row.worst.regret >= row.average);
+  }
+  // Recompute one leg by hand from oracleGradeEvent.
+  let manual = 0;
+  for (const e of log.legs[0]) manual += oracleGradeEvent(e, 0)[0].regret;
+  let leg2 = 0;
+  for (const e of log.legs[1]) leg2 += oracleGradeEvent(e, 1)[0].regret;
+  assert.equal(manual + leg2, summary[0].total);
+  const seeds = Array.from({ length: 24 }, (_, i) => `league-${i + 1}`);
+  const { rows, duels } = runLeague(REFERENCE_BOTS, seeds);
+  const regret = leagueRegret(REFERENCE_BOTS, duels);
+  assert.equal(regret.size, 12);
+  for (const row of rows) {
+    const r = regret.get(row.bot.id);
+    assert.equal(r.orders, row.played * 60);
+    assert.ok(r.average > 0 && r.average < 3, `${row.bot.name} regret/order sane`);
+  }
+  // The DP champion leaves less on the table than the margin bot it replaced
+  // at the top, and the seeded baseline is a floor, not a joke.
+  assert.ok(regret.get('orakel').average < regret.get('marge').average);
+  const zufall = rows.find((r) => r.bot.id === 'zufall-fix');
+  assert.ok(zufall.points > rows.at(-1).points, 'baseline is not last');
+  assert.ok(zufall.averageScore > 45, 'baseline average is respectable');
+  assert.equal(rows[0].bot.id, 'orakel', 'exact-DP Orakel tops the league');
+});
+
+test('EV advisor: recommendation maximises modelled expected value', () => {
+  const state = { cost: 6, priceCeiling: 20, orderSize: 2, ownCapacity: 24 };
+  const advice = adviseBid(state);
+  assert.ok(advice.candidates.length === 14);
+  for (const c of advice.candidates) {
+    assert.ok(c.pWin > 0 && c.pWin <= 1);
+    assert.ok(advice.recommended.ev >= c.ev - 1e-9, 'recommended is argmax EV');
+  }
+  // Win probability falls as the bid rises; priority helps at the same bid.
+  for (let i = 1; i < advice.candidates.length; i++) {
+    assert.ok(advice.candidates[i].pWin < advice.candidates[i - 1].pWin);
+  }
+  const withPriority = adviseBid(state, { priority: true });
+  assert.ok(withPriority.candidates[0].pWin > advice.candidates[0].pWin);
+  // No valid bid exists / no capacity: advisor says pass.
+  assert.equal(adviseBid({ cost: 15, priceCeiling: 12, orderSize: 5, ownCapacity: 24 }).recommended.bid, null);
+  assert.equal(adviseBid({ cost: 6, priceCeiling: 20, orderSize: 2, ownCapacity: 1 }).recommended.bid, null);
+  // A fat order is worth bidding on; the bid stays inside the valid range.
+  const fat = adviseBid({ cost: 3, priceCeiling: 28, orderSize: 1, ownCapacity: 24 });
+  assert.ok(fat.recommended.bid > 3 && fat.recommended.bid <= 28 && fat.recommended.ev > 0);
+});
+
+test('new bots are deterministic, distinct, and competitive', () => {
+  for (const bot of [orakelBot, adaptBot, densityBot, tempoBot, zufallBot]) {
+    const a = runDuel('det-5', bot, margeBot);
+    const b = runDuel('det-5', bot, margeBot);
+    assert.equal(a.hash, b.hash, `${bot.name} deterministic`);
+    assert.ok(validateDuelLog(a).ok);
+  }
+  const seeds = Array.from({ length: 12 }, (_, i) => `profile-${i + 1}`);
+  const profiles = profileFieldOverSeeds(REFERENCE_BOTS, seeds);
+  const byId = Object.fromEntries(profiles.map((p) => [p.bot.id, p]));
+  assert.ok(byId.density.bidRate < byId.tempo.bidRate, 'Density is pickier than Tempo');
+  assert.ok(byId.orakel.averageScore > byId.adapt.averageScore, 'DP out-scores feedback');
+  assert.ok(byId.orakel.winRate > 60, 'Orakel wins most duels');
+  const fingerprints = new Set(profiles.map((p) =>
+    `${p.bidRate}/${Math.round(p.marginShare * 100)}/${p.averageScore.toFixed(0)}`));
+  assert.ok(fingerprints.size >= 11, 'measured profiles are distinct, not clones');
 });

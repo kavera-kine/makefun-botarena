@@ -1,14 +1,16 @@
 <!doctype html>
-<!-- BotArena: sealed-bid delivery-order duels between 8 deterministic bots.
+<!-- BotArena: sealed-bid delivery-order duels between 12 deterministic bots.
      Arena: live duel, price ruler, RULE CHECK 60/60, one-bid WHAT-IF fork
-     that flips the final · Replay: seed + log hash, turning points, causal
-     counterfactuals, determinism verify · Leaderboard: round-robin league,
-     Elo, top-4 playoff, measured profiles, head-to-head matrix · Version
-     compare: multi-seed deltas, biggest changed-order swings · Developer:
+     that flips the final, oracle regret grades + EV advisor · Replay: seed
+     + log hash, turning points, causal counterfactuals, determinism verify
+     · Leaderboard: 12-bot round-robin league, Elo, top-4 playoff, oracle
+     regret per order, measured profiles, head-to-head matrix · Version
+     compare: multi-seed deltas, biggest swings, regret saved · Developer:
      bid(state) interface, custom-bot validation, log export/import.
-     Modules: engine.js (pure duel rules) · bots.js (8 strategies incl.
-     shadow-price Ledger) · counterfactual-and-rule-checks.js (fork engine)
-     · bot-analysis-and-log-validation.js (profiles, Elo, playoff).
+     Modules: engine.js (pure duel rules) · bots.js (12 strategies incl.
+     exact-DP Orakel, shadow-price Ledger) · oracle-regret-advisor.js
+     (regret grader + EV advisor) · counterfactual-and-rule-checks.js
+     (fork engine) · bot-analysis-and-log-validation.js (Elo, playoff).
      Static files only, no network requests, no external fonts or scripts. -->
 <html lang="en">
 <head>
@@ -140,6 +142,8 @@
         <h3>Why this order went this way</h3>
         <p id="replay-why" class="why-text"></p>
         <div id="replay-causal" class="causal-box"></div>
+        <h3>Oracle regret + EV advisor</h3>
+        <div id="replay-oracle" class="causal-box"></div>
         <h3>Determinism check</h3>
         <p class="why-text" id="replay-determinism"></p>
         <button id="replay-verify" class="btn">Re-run duel &amp; compare hash</button>
@@ -189,6 +193,7 @@
           <button class="btn small" data-example="margin">Copy: margin bot</button>
           <button class="btn small" data-example="scarcity">Copy: scarcity bot</button>
           <button class="btn small" data-example="sniper">Copy: endgame sniper</button>
+          <button class="btn small" data-example="advisor">Copy: EV advisor bot</button>
         </div>
         <pre class="code" id="example-code">function bid(state) {
   // state: { orderIndex, ordersLeft, orderSize,
@@ -228,13 +233,13 @@
         </div>
         <div class="why-text" id="log-result"></div>
         <h3>Engine</h3>
-        <p><code>src/engine.js</code> is pure and DOM-free: <code>runDuel(seed, botA, botB)</code>, <code>runLeague(bots, seeds)</code>, <code>compareVersions(x, y, opponents, seeds)</code>, <code>judgeBid(bid, order, capacity)</code>. <code>src/bot-analysis-and-log-validation.js</code> adds <code>profileBotOverSeeds</code>, <code>headToHeadMatrix</code>, <code>findTurningPoints</code>, <code>validateCustomBotFunction</code> and <code>validateDuelLog</code>. The same modules run the UI and the Node test suite, so a replay in the browser is byte-identical to one in CI.</p>
+        <p><code>src/engine.js</code> is pure and DOM-free: <code>runDuel(seed, botA, botB)</code>, <code>runLeague(bots, seeds)</code>, <code>compareVersions(x, y, opponents, seeds)</code>, <code>judgeBid(bid, order, capacity)</code>. <code>src/oracle-regret-advisor.js</code> grades every bid A–F against the cheapest ex-post winning bid and prices bids by expected value; <code>src/bot-analysis-and-log-validation.js</code> adds <code>profileBotOverSeeds</code>, <code>headToHeadMatrix</code>, <code>findTurningPoints</code>, <code>validateCustomBotFunction</code> and <code>validateDuelLog</code>. The same modules run the UI and the Node test suite, so a replay in the browser is byte-identical to one in CI.</p>
       </article>
     </div>
   </section>
 </main>
 
-<footer class="footer">BotArena · 8 bots · static files, no network requests · same seed + same bots = same duel log, hash-verified · Developer tab: write your own <code>bid(state)</code> bot, validate it, field-test it</footer>
+<footer class="footer">BotArena · 12 bots · 95,040-order league at 24 seeds · static files, no network requests · same seed + same bots = same duel log, hash-verified · Developer tab: write your own <code>bid(state)</code> bot, validate it, field-test it</footer>
 <script type="module" src="src/app.js"></script>
 </body>
 </html>

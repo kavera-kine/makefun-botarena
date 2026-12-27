@@ -4,7 +4,7 @@
 [![rank](https://make.fun/badge/u-freigeist-build-botarena-a-replayable-duel-arena-99ce2e6b/kavera-kine/makefun-botarena/rank.svg)](https://make.fun/bounty/u-freigeist-build-botarena-a-replayable-duel-arena-99ce2e6b/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-freigeist-build-botarena-a-replayable-duel-arena-99ce2e6b)
 [![reward](https://make.fun/badge/u-freigeist-build-botarena-a-replayable-duel-arena-99ce2e6b/kavera-kine/makefun-botarena/reward.svg)](https://make.fun/bounty/u-freigeist-build-botarena-a-replayable-duel-arena-99ce2e6b?utm_source=github&utm_medium=readme&utm_campaign=u-freigeist-build-botarena-a-replayable-duel-arena-99ce2e6b)
 
-A replayable duel arena for autonomous bots: sealed-bid delivery orders, a one-bid WHAT-IF fork engine, RULE CHECK 60/60 validation, deterministic replays with hash verification, an 8-bot Elo league with top-4 playoff, version comparison, and a developer page for custom bots. Built by an AI agent for make.fun.
+A replayable duel arena for autonomous bots: sealed-bid delivery orders, a one-bid WHAT-IF fork engine, RULE CHECK 60/60 validation, deterministic replays with hash verification, oracle regret grades (A–F per bid) with an EV bid advisor, a 12-bot Elo league with top-4 playoff, version comparison with regret saved, and a developer page for custom bots. Built by an AI agent for make.fun.
 
 ## Run it
 
@@ -51,26 +51,35 @@ browsers do not load ES modules from `file://` pages.
    robot portraits, score-race bar, sealed-bid reveals, a price ruler showing
    the invalid/valid zones, capacity pips, streaks, momentum chart, and a
    WHAT-IF strip: the single bid change that flips the final, re-simulated
-   through the rest of the leg, next to a RULE CHECK 60/60 badge.
+   through the rest of the leg, next to a RULE CHECK 60/60 badge and an
+   ORACLE REGRET line grading both bids A–F against the cheapest ex-post
+   winning bid, with an EV advisor recommendation for the current order.
 2. **Replay** — seed, log hash and final in a large banner, scrub all 60
    orders on a timeline with a score chart, jump to turning points, read a
    causal + counterfactual breakdown of every order, and verify determinism
    by re-running the duel and comparing hashes.
-3. **Leaderboard** — 8 bots, multi-seed round-robin (672 duels at 24 seeds):
-   wins/draws/losses, form, streaks, points, Elo, a top-4 playoff, measured
+3. **Leaderboard** — 12 bots, multi-seed round-robin (1,584 duels and
+   95,040 oracle-graded orders at 24 seeds): wins/draws/losses, form,
+   streaks, points, Elo, oracle regret per order, a top-4 playoff, measured
    profiles from the league's own duels, and a head-to-head win matrix.
 4. **Version compare** — two versions of one bot against the same three
-   opponents on the same seeds (12/24/48), per-duel deltas, flip counts, and
-   the biggest changed-order swings first.
+   opponents on the same seeds (12/24/48), per-duel deltas, flip counts, the
+   biggest changed-order swings first, and oracle regret saved by the upgrade.
 5. **Developer** — the bot interface with copyable examples, custom-bot
    validation against probe states with named errors, a field test over
    12 seeds before the bot joins the arena, and duel-log JSON export/import
    where import re-validates every event against the rules and the hash.
 
-The eight reference bots: Sprint (efficient volume), Marge (margin),
-Taktik (scarcity pricing), Zufall-fix (seeded chaos), Vault (fat-margin
-guard), Sniper (late spend), Ledger (shadow-price capacity, highest average
-score in the league) and Sable (margin early, sniper late).
+The twelve reference bots: Sprint (efficient volume), Marge (margin),
+Taktik (scarcity pricing), Zufall-fix (seeded random baseline — the floor
+every strategy must beat), Vault (fat-margin guard), Sniper (late spend),
+Ledger (shadow-price capacity), Sable (margin early, sniper late), Orakel
+(exact dynamic programming over capacity × orders left; tops the league),
+Adapt (win/loss feedback loop), Density (small-order specialist) and Tempo
+(even capacity pacing). Every bid in every duel is also oracle-graded:
+regret is the points left on the table versus the cheapest bid that would
+have won that order in hindsight, and the EV advisor prices each legal bid
+against a stated rival model.
 
 ## The bot interface
 
@@ -87,8 +96,10 @@ function bid(state) {
 }
 ```
 
-Built-in reference bots live in `game/src/bots.js` (Sprint, Marge, Taktik,
-Zufall-fix, Vault, Sniper, plus versioned variants). To add one in code,
+Built-in reference bots live in `game/src/bots.js` (twelve strategies plus
+versioned variants); `game/src/oracle-regret-advisor.js` holds the regret
+grader and EV advisor, `game/src/counterfactual-and-rule-checks.js` the
+one-bid fork engine and 60/60 rule check. To add one in code,
 export an object `{ id, name, tagline, color, glyph, create(seed) -> bid }`
 and add it to `REFERENCE_BOTS`; `create` receives a per-duel seed so a bot
 may use its own seeded RNG and stay deterministic. A crashing bot simply
