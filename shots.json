@@ -1,6 +1,18 @@
 [
-  { "name": "1-live-duel.jpg", "query": "?screen=arena&seed=arena-278&a=taktik&b=marge&at=43" },
-  { "name": "2-replay.jpg", "query": "?screen=replay&seed=arena-278&a=taktik&b=marge&at=43" },
-  { "name": "3-leaderboard.jpg", "query": "?screen=leaderboard&bot=marge" },
-  { "name": "4-version-compare.jpg", "query": "?screen=compare" }
+  {
+    "name": "1-live-duel.jpg",
+    "query": "?screen=arena&seed=arena-278&a=taktik&b=marge&at=43"
+  },
+  {
+    "name": "2-replay.jpg",
+    "query": "?screen=replay&seed=arena-278&a=taktik&b=marge&at=43"
+  },
+  {
+    "name": "3-leaderboard.jpg",
+    "query": "?screen=leaderboard&bot=ledger"
+  },
+  {
+    "name": "4-version-compare.jpg",
+    "query": "?screen=compare"
+  }
 ]

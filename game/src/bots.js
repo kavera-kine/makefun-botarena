@@ -12,21 +12,22 @@ const clampBid = (bid, state) => {
   return rounded;
 };
 
-/** Sprint: bids just above cost to win volume before its capacity runs out. */
+/** Sprint v2: volume, but only on capacity-efficient orders. */
 export const sprintBot = {
   id: 'sprint',
-  strategy: 'Win volume at cost+1..3 before capacity runs dry.',
-  weakness: 'Strands points on fat orders and starves late.',
+  strategy: 'Win volume at cost+1..3, only when profit per capacity unit pays.',
+  weakness: 'Thin big orders leak away; late capacity can strand.',
   name: 'Sprint',
-  tagline: 'Bids a hair above cost, wins volume, burns capacity early.',
+  tagline: 'Bids a hair above cost on efficient orders, wins volume fast.',
   color: '#ffb454',
   glyph: '»',
   create() {
     return (state) => {
       const headroom = state.priceCeiling - state.cost;
       if (headroom < 1) return null;
-      if (state.orderSize >= 4 && headroom <= 2 && state.ordersLeft > 12) return null;
-      return clampBid(state.cost + 1 + (headroom > 9 ? 2 : headroom > 5 ? 1 : 0), state);
+      // v2: skip orders whose headroom per capacity unit is poor value.
+      if (state.ordersLeft > 6 && headroom / state.orderSize < 2.2) return null;
+      return clampBid(state.cost + 1 + (headroom > 10 ? 2 : headroom > 6 ? 1 : 0), state);
     };
   },
 };
@@ -104,13 +105,13 @@ export const zufallBot = {
   },
 };
 
-/** Vault: hoards capacity for big orders, ignores small fry. */
+/** Vault v2: only fat profit-per-capacity orders, then spends down late. */
 export const vaultBot = {
   id: 'vault',
-  strategy: 'Hoard capacity for 4-5 unit orders, ignore small fry.',
-  weakness: 'Slow start; small-order profit leaks away.',
+  strategy: 'Bid only when headroom per capacity unit is fat; spend down late.',
+  weakness: 'Passes many winnable orders; a thin endgame wastes the hoard.',
   name: 'Vault',
-  tagline: 'Hoards capacity for the big orders, ignores small fry.',
+  tagline: 'Guards capacity for fat-margin orders, ignores thin ones.',
   color: '#7ee787',
   glyph: '⬢',
   create() {
@@ -118,10 +119,56 @@ export const vaultBot = {
       const headroom = state.priceCeiling - state.cost;
       if (headroom < 1) return null;
       const endgame = state.ordersLeft <= 8;
-      if (!endgame && state.orderSize <= 1 && headroom < 6) return null;
-      if (!endgame && headroom < 3) return null;
-      const share = state.orderSize >= 4 ? 0.18 : 0.3;
-      return clampBid(state.cost + Math.max(2, Math.round(headroom * share)), state);
+      if (!endgame && headroom / state.orderSize < 2.6) return null;
+      const share = endgame ? 0.08 : state.orderSize >= 4 ? 0.22 : 0.34;
+      return clampBid(state.cost + Math.max(1, Math.round(headroom * share)), state);
+    };
+  },
+};
+
+/**
+ * Ledger: prices capacity by its shadow value. Capacity is worth more when
+ * scarce relative to orders left, so the bid share rises with scarcity and
+ * poor profit-per-unit orders are passed. Tuned over 48 league seeds, where
+ * it out-scores every other reference bot on average score.
+ */
+export const ledgerBot = {
+  id: 'ledger',
+  strategy: 'Shadow-price every capacity unit; bid cost plus scarcity value.',
+  weakness: 'Model assumes an average opponent; patient margin bots exploit it.',
+  name: 'Ledger',
+  tagline: 'Prices every capacity unit by expected value, never overpays.',
+  color: '#ffd166',
+  glyph: '∑',
+  create() {
+    return (state) => {
+      const headroom = state.priceCeiling - state.cost;
+      if (headroom < 1) return null;
+      const capacityPerOrder = state.ownCapacity / Math.max(1, state.ordersLeft);
+      const shadowPrice = Math.max(0.4, 4.2 * Math.exp(-1.15 * capacityPerOrder)) * 1.45;
+      if (headroom / state.orderSize < shadowPrice * 0.55 && state.ordersLeft > 4) return null;
+      const share = Math.min(0.75, Math.max(0.06, 0.15 + shadowPrice / 9));
+      return clampBid(state.cost + Math.max(1, Math.round(headroom * share)), state);
+    };
+  },
+};
+
+/** Sable: margin bot early, sniper in the last nine orders. */
+export const sableBot = {
+  id: 'sable',
+  strategy: 'Keep 40% margin early, then bid cost+1 on everything late.',
+  weakness: 'The switch is predictable; thin late orders waste the hoard.',
+  name: 'Sable',
+  tagline: 'Patient margin early, ruthless cost+1 sniper late.',
+  color: '#f4f1de',
+  glyph: '◐',
+  create() {
+    return (state) => {
+      const headroom = state.priceCeiling - state.cost;
+      if (headroom < 1) return null;
+      if (state.ordersLeft <= 9) return clampBid(state.cost + 1, state);
+      if (headroom < 4) return null;
+      return clampBid(state.cost + Math.max(2, Math.round(headroom * 0.4)), state);
     };
   },
 };
@@ -148,7 +195,9 @@ export const sniperBot = {
 };
 
 /** The built-in league roster shown on the leaderboard. */
-export const REFERENCE_BOTS = [sprintBot, margeBot, taktikBot, zufallBot, vaultBot, sniperBot];
+export const REFERENCE_BOTS = [
+  sprintBot, margeBot, taktikBot, zufallBot, vaultBot, sniperBot, ledgerBot, sableBot,
+];
 
 /** Version pairs offered on the version-comparison screen. */
 export const VERSION_PAIRS = [

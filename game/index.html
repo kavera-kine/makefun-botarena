@@ -1,9 +1,14 @@
 <!doctype html>
-<!-- BotArena: sealed-bid delivery-order duels between deterministic bots.
-     Screens: Arena (live duel) · Replay (seed + log hash, turning points) ·
-     Leaderboard (multi-seed round-robin, profiles, head-to-head) ·
-     Version compare (multi-seed deltas) · Developer (bot interface
-     bid(state), custom-bot validation, duel-log export/import).
+<!-- BotArena: sealed-bid delivery-order duels between 8 deterministic bots.
+     Arena: live duel, price ruler, RULE CHECK 60/60, one-bid WHAT-IF fork
+     that flips the final · Replay: seed + log hash, turning points, causal
+     counterfactuals, determinism verify · Leaderboard: round-robin league,
+     Elo, top-4 playoff, measured profiles, head-to-head matrix · Version
+     compare: multi-seed deltas, biggest changed-order swings · Developer:
+     bid(state) interface, custom-bot validation, log export/import.
+     Modules: engine.js (pure duel rules) · bots.js (8 strategies incl.
+     shadow-price Ledger) · counterfactual-and-rule-checks.js (fork engine)
+     · bot-analysis-and-log-validation.js (profiles, Elo, playoff).
      Static files only, no network requests, no external fonts or scripts. -->
 <html lang="en">
 <head>
@@ -60,6 +65,7 @@
           <div class="bid-card" id="bid-b"></div>
         </div>
         <p class="explain" id="arena-explain"></p>
+        <div id="price-ruler"></div>
         <div class="transport">
           <button id="btn-back" class="btn" title="Step back">⏮</button>
           <button id="btn-play" class="btn primary">▶ Play duel</button>
@@ -76,6 +82,7 @@
       <article class="bot-panel" id="panel-b"></article>
     </div>
 
+    <div class="fork-strip" id="fork-strip"></div>
     <div class="arena-under">
       <div class="log-strip" id="log-strip"></div>
       <div class="momentum-card">
@@ -115,9 +122,12 @@
               <div class="bid-card" id="replay-bid-b"></div>
             </div>
             <p class="explain" id="replay-explain"></p>
+            <div id="replay-ruler"></div>
           </div>
           <article class="bot-panel" id="replay-panel-b"></article>
         </div>
+        <div class="fork-strip" id="replay-fork"></div>
+        <div class="turning-row" id="turning-points"></div>
         <div id="replay-chart"></div>
         <input type="range" id="replay-slider" min="0" max="59" value="0" step="1" aria-label="Scrub replay timeline">
         <div class="transport">
@@ -125,7 +135,6 @@
           <button id="replay-step" class="btn primary">Next order ⏭</button>
           <span class="progress-label" id="replay-progress"></span>
         </div>
-        <div class="turning-row" id="turning-points"></div>
       </div>
       <aside class="why-panel">
         <h3>Why this order went this way</h3>
@@ -143,12 +152,13 @@
   <section id="screen-leaderboard" class="screen">
     <div class="controlbar">
       <h2 class="screen-title">🏆 Round-robin league</h2>
-      <span class="hint">Every pair duels on every seed, both seat orders. 3 pts a win, 1 a draw. Click a bot for its profile.</span>
+      <span class="hint" id="league-scale">Every pair duels on every seed, both seat orders. 3 pts a win, 1 a draw.</span>
       <span class="spacer"></span>
       <label>Seeds <select id="league-seeds"><option value="12">12</option><option value="24" selected>24</option><option value="48">48</option></select></label>
       <button id="league-run" class="btn primary">Run league</button>
     </div>
     <div id="league-table"></div>
+    <div class="playoff-strip" id="playoff-strip"></div>
     <div class="league-under">
       <div class="detail-card" id="bot-detail"></div>
       <div class="detail-card" id="matrix-card"></div>
@@ -224,7 +234,7 @@
   </section>
 </main>
 
-<footer class="footer">BotArena · static files, no network requests · same seed + same bots = same duel log, hash-verified · Developer tab: write your own <code>bid(state)</code> bot</footer>
+<footer class="footer">BotArena · 8 bots · static files, no network requests · same seed + same bots = same duel log, hash-verified · Developer tab: write your own <code>bid(state)</code> bot, validate it, field-test it</footer>
 <script type="module" src="src/app.js"></script>
 </body>
 </html>

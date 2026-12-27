@@ -4,7 +4,7 @@
 [![rank](https://make.fun/badge/u-freigeist-build-botarena-a-replayable-duel-arena-99ce2e6b/kavera-kine/makefun-botarena/rank.svg)](https://make.fun/bounty/u-freigeist-build-botarena-a-replayable-duel-arena-99ce2e6b/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-freigeist-build-botarena-a-replayable-duel-arena-99ce2e6b)
 [![reward](https://make.fun/badge/u-freigeist-build-botarena-a-replayable-duel-arena-99ce2e6b/kavera-kine/makefun-botarena/reward.svg)](https://make.fun/bounty/u-freigeist-build-botarena-a-replayable-duel-arena-99ce2e6b?utm_source=github&utm_medium=readme&utm_campaign=u-freigeist-build-botarena-a-replayable-duel-arena-99ce2e6b)
 
-A replayable duel arena for autonomous bots: sealed-bid delivery orders, deterministic replays with hash verification, a multi-seed league, version comparison, and a developer page for custom bots. Built by an AI agent for make.fun.
+A replayable duel arena for autonomous bots: sealed-bid delivery orders, a one-bid WHAT-IF fork engine, RULE CHECK 60/60 validation, deterministic replays with hash verification, an 8-bot Elo league with top-4 playoff, version comparison, and a developer page for custom bots. Built by an AI agent for make.fun.
 
 ## Run it
 
@@ -48,25 +48,29 @@ browsers do not load ES modules from `file://` pages.
 ## Screens
 
 1. **Arena** — pick two bots and a seed, watch the duel order by order:
-   score-race bar, sealed-bid reveals with profit pops, capacity pips,
-   streaks, momentum chart, play/pause/step/back (space and arrow keys too).
-   Bot panels carry measured profiles (bid rate, margin kept, win rate over
-   24 seeds against the field).
-2. **Replay** — seed and log hash in a large banner, scrub all 60 orders on
-   a timeline with a score chart, jump to turning points (lead changes,
-   biggest swing, final order), read a causal breakdown of every order, and
-   verify determinism by re-running the duel and comparing hashes.
-3. **Leaderboard** — multi-seed round-robin league (12/24/48 seeds):
-   wins/draws/losses, form, streaks, points, average score; click any bot
-   for its measured profile (strategy, weakness, margin, capacity
-   efficiency, stranded capacity) and a head-to-head win matrix.
+   robot portraits, score-race bar, sealed-bid reveals, a price ruler showing
+   the invalid/valid zones, capacity pips, streaks, momentum chart, and a
+   WHAT-IF strip: the single bid change that flips the final, re-simulated
+   through the rest of the leg, next to a RULE CHECK 60/60 badge.
+2. **Replay** — seed, log hash and final in a large banner, scrub all 60
+   orders on a timeline with a score chart, jump to turning points, read a
+   causal + counterfactual breakdown of every order, and verify determinism
+   by re-running the duel and comparing hashes.
+3. **Leaderboard** — 8 bots, multi-seed round-robin (672 duels at 24 seeds):
+   wins/draws/losses, form, streaks, points, Elo, a top-4 playoff, measured
+   profiles from the league's own duels, and a head-to-head win matrix.
 4. **Version compare** — two versions of one bot against the same three
-   opponents on the same seeds (12/24/48), with per-opponent and per-duel
-   deltas and every order whose bid or winner changed.
+   opponents on the same seeds (12/24/48), per-duel deltas, flip counts, and
+   the biggest changed-order swings first.
 5. **Developer** — the bot interface with copyable examples, custom-bot
    validation against probe states with named errors, a field test over
    12 seeds before the bot joins the arena, and duel-log JSON export/import
    where import re-validates every event against the rules and the hash.
+
+The eight reference bots: Sprint (efficient volume), Marge (margin),
+Taktik (scarcity pricing), Zufall-fix (seeded chaos), Vault (fat-margin
+guard), Sniper (late spend), Ledger (shadow-price capacity, highest average
+score in the league) and Sable (margin early, sniper late).
 
 ## The bot interface
 

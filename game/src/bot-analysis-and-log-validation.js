@@ -258,3 +258,80 @@ export function validateDuelLog(log) {
   if (!hashOk) errors.push(`content hash mismatch: log says #${hash}, content hashes to #${logHash(rest)}.`);
   return { ok: errors.length === 0, errors, hashOk };
 }
+
+/**
+ * Profile a bot from duels already played (the league table's own duels), so
+ * the profile average always matches the leaderboard average exactly.
+ */
+export function profileFromDuels(bot, duels) {
+  let played = 0, wins = 0, draws = 0, score = 0, ordersSeen = 0, bidsPlaced = 0;
+  let ordersWon = 0, profit = 0, capacitySpent = 0, capacityStranded = 0;
+  let marginShareSum = 0, marginSamples = 0, passesWithHeadroom = 0;
+  for (const log of duels) {
+    const seat = log.bots.findIndex((b) => b.id === bot.id);
+    if (seat === -1) continue;
+    played++;
+    if (log.winner === seat) wins++; else if (log.winner === -1) draws++;
+    score += log.totals[seat];
+    for (const leg of log.legs) {
+      capacityStranded += leg.at(-1).capacityAfter[seat];
+      for (const e of leg) {
+        ordersSeen++;
+        const headroom = e.ceiling - e.cost;
+        if (e.bids[seat] === null || e.bids[seat] === undefined) {
+          if (headroom >= 3) passesWithHeadroom++;
+        } else if (e.valid[seat]) {
+          bidsPlaced++;
+          if (headroom > 0) { marginShareSum += (e.bids[seat] - e.cost) / headroom; marginSamples++; }
+        }
+        if (e.winnerSeat === seat) { ordersWon++; profit += e.profit; capacitySpent += e.size; }
+      }
+    }
+  }
+  return {
+    bot, duels: played, wins, draws, losses: played - wins - draws,
+    winRate: pct(wins, played),
+    averageScore: played ? score / played : 0,
+    bidRate: pct(bidsPlaced, ordersSeen),
+    passRate: pct(passesWithHeadroom, ordersSeen),
+    orderWinRate: pct(ordersWon, ordersSeen),
+    marginShare: marginSamples ? marginShareSum / marginSamples : 0,
+    profitPerCapacity: capacitySpent ? profit / capacitySpent : 0,
+    averageStranded: played ? capacityStranded / (played * 2) : 0,
+  };
+}
+
+/** Elo ratings (K=24, start 1500) from league duels in played order. */
+export function eloRatings(bots, duels) {
+  const elo = new Map(bots.map((b) => [b.id, 1500]));
+  for (const log of duels) {
+    const [a, b] = log.bots.map((x) => x.id);
+    if (!elo.has(a) || !elo.has(b)) continue;
+    const expectedA = 1 / (1 + 10 ** ((elo.get(b) - elo.get(a)) / 400));
+    const actualA = log.winner === -1 ? 0.5 : log.winner === 0 ? 1 : 0;
+    elo.set(a, elo.get(a) + 24 * (actualA - expectedA));
+    elo.set(b, elo.get(b) + 24 * ((1 - actualA) - (1 - expectedA)));
+  }
+  return elo;
+}
+
+/**
+ * Top-4 playoff: semifinals 1v4 and 2v3, then a final, each decided by
+ * total score over the same playoff seeds. Deterministic like the league.
+ */
+export function runPlayoff(topBots, seeds) {
+  const series = (botA, botB) => {
+    let scoreA = 0, scoreB = 0, winsA = 0, winsB = 0;
+    for (const seed of seeds) {
+      const log = runDuel(seed, botA, botB);
+      scoreA += log.totals[0]; scoreB += log.totals[1];
+      if (log.winner === 0) winsA++; else if (log.winner === 1) winsB++;
+    }
+    const winner = scoreA === scoreB ? (winsA >= winsB ? botA : botB) : scoreA > scoreB ? botA : botB;
+    return { botA, botB, scoreA, scoreB, winsA, winsB, winner, duels: seeds.length };
+  };
+  const semi1 = series(topBots[0], topBots[3]);
+  const semi2 = series(topBots[1], topBots[2]);
+  const final = series(semi1.winner, semi2.winner);
+  return { semi1, semi2, final, champion: final.winner };
+}

@@ -6,9 +6,10 @@
 import { runDuel, runLeague, compareVersions, explainEvent, START_CAPACITY } from './engine.js';
 import { REFERENCE_BOTS, VERSION_PAIRS } from './bots.js';
 import {
-  profileFieldOverSeeds, headToHeadMatrix, formAndStreak, findTurningPoints,
+  profileFromDuels, eloRatings, runPlayoff, formAndStreak, findTurningPoints,
   scoreSeries, validateCustomBotFunction, testCustomBotAgainstField, validateDuelLog,
 } from './bot-analysis-and-log-validation.js';
+import { findBestFork, ruleCheckLog } from './counterfactual-and-rule-checks.js';
 
 const $ = (id) => document.getElementById(id);
 const bots = [...REFERENCE_BOTS];
@@ -18,8 +19,13 @@ const seedsNamed = (prefix, n) => Array.from({ length: n }, (_, i) => `${prefix}
 
 // Cached multi-seed profiles power the bot panels and leaderboard detail.
 let profileCache = null;
+let leagueDuelCache = null;
 function fieldProfiles() {
-  if (!profileCache) profileCache = profileFieldOverSeeds(REFERENCE_BOTS, seedsNamed('profile', 24));
+  if (!profileCache) {
+    // Profiles come from the league's own duels, so panel and table agree.
+    leagueDuelCache = runLeague(REFERENCE_BOTS, seedsNamed('league', 24)).duels;
+    profileCache = REFERENCE_BOTS.map((bot) => profileFromDuels(bot, leagueDuelCache));
+  }
   return profileCache;
 }
 const profileOf = (bot) => fieldProfiles().find((p) => p.bot.id === bot.id);
@@ -44,12 +50,42 @@ function profileBarsHTML(bot) {
   </div>`;
 }
 
-function botPanelHTML(bot, score, capacity, won, streak, extraLabel) {
+// Parametric robot portrait: every bot gets its own face, coloured by identity.
+function robotPortraitSVG(bot) {
+  const seedNum = [...bot.id].reduce((a, c) => a + c.charCodeAt(0), 0);
+  const antenna = seedNum % 3;
+  const eyes = seedNum % 2;
+  const mouth = Math.floor(seedNum / 2) % 3;
+  const c = bot.color ?? '#4dd8ff';
+  const antennaSVG = antenna === 0
+    ? `<line x1="50" y1="8" x2="50" y2="22" stroke="${c}" stroke-width="5"/><circle cx="50" cy="8" r="6" fill="${c}"/>`
+    : antenna === 1
+      ? `<line x1="32" y1="14" x2="24" y2="2" stroke="${c}" stroke-width="5"/><line x1="68" y1="14" x2="76" y2="2" stroke="${c}" stroke-width="5"/><circle cx="24" cy="4" r="5" fill="${c}"/><circle cx="76" cy="4" r="5" fill="${c}"/>`
+      : `<rect x="38" y="2" width="24" height="10" rx="5" fill="${c}"/>`;
+  const eyesSVG = eyes === 0
+    ? `<circle cx="36" cy="48" r="7" fill="#0a0f1e"/><circle cx="64" cy="48" r="7" fill="#0a0f1e"/><circle cx="38" cy="45" r="2.4" fill="#fff"/><circle cx="66" cy="45" r="2.4" fill="#fff"/>`
+    : `<rect x="27" y="42" width="18" height="10" rx="5" fill="#0a0f1e"/><rect x="55" y="42" width="18" height="10" rx="5" fill="#0a0f1e"/>`;
+  const mouthSVG = mouth === 0
+    ? `<path d="M36 70 Q50 80 64 70" stroke="#0a0f1e" stroke-width="5" fill="none" stroke-linecap="round"/>`
+    : mouth === 1
+      ? `<rect x="36" y="68" width="28" height="7" rx="3.5" fill="#0a0f1e"/>`
+      : `<path d="M38 74 L46 66 L54 74 L62 66" stroke="#0a0f1e" stroke-width="5" fill="none" stroke-linecap="round"/>`;
+  return `<svg class="robot-portrait" viewBox="0 0 100 92" role="img" aria-label="${esc(bot.name)} robot portrait">
+    ${antennaSVG}
+    <rect x="14" y="20" width="72" height="62" rx="18" fill="${c}"/>
+    <rect x="6" y="42" width="9" height="20" rx="4" fill="${c}" opacity="0.65"/>
+    <rect x="85" y="42" width="9" height="20" rx="4" fill="${c}" opacity="0.65"/>
+    ${eyesSVG}${mouthSVG}
+    <text x="50" y="99" text-anchor="middle" font-size="13" font-weight="800" fill="${c}">${esc(bot.glyph ?? '')}</text>
+  </svg>`;
+}
+
+function botPanelHTML(bot, score, capacity, won, streak, extraLabel, spentTotal) {
   const pct = Math.max(0, Math.min(100, (capacity / START_CAPACITY) * 100));
   const pips = Array.from({ length: START_CAPACITY }, (_, i) =>
     `<span class="cap-pip ${i < capacity ? 'full' : ''}"></span>`).join('');
   return `
-    <div class="bot-avatar">${esc(bot.glyph ?? 'B')}</div>
+    <div class="bot-avatar">${robotPortraitSVG(bot)}</div>
     <h3 class="bot-name">${esc(bot.name)} ${streak >= 3 ? '<span class="streak">🔥' + streak + '</span>' : ''}</h3>
     <p class="bot-tag">${esc(bot.tagline ?? '')}</p>
     <div class="bot-score">${score}</div>
@@ -61,16 +97,46 @@ function botPanelHTML(bot, score, capacity, won, streak, extraLabel) {
     </div>
     <div class="bot-stats">
       <div><b>${won}</b><span>orders won</span></div>
-      <div><b>${START_CAPACITY - capacity}</b><span>capacity spent</span></div>
-      <div><b>${capacity ? (score / Math.max(1, START_CAPACITY - capacity)).toFixed(1) : '—'}</b><span>pts / capacity</span></div>
+      <div><b>${spentTotal}</b><span>capacity spent</span></div>
+      <div><b>${spentTotal ? (score / spentTotal).toFixed(2) : '—'}</b><span>pts / capacity</span></div>
     </div>
     ${profileBarsHTML(bot)}`;
 }
 
-function paintPanel(el, bot, score, capacity, won, glow, extraLabel, streak = 0) {
+function paintPanel(el, bot, score, capacity, won, glow, extraLabel, streak = 0, spentTotal = START_CAPACITY - capacity) {
   el.style.setProperty('--bot', bot.color ?? '#4dd8ff');
   el.classList.toggle('winner-glow', Boolean(glow));
-  el.innerHTML = botPanelHTML(bot, score, capacity, won, streak, extraLabel);
+  el.innerHTML = botPanelHTML(bot, score, capacity, won, streak, extraLabel, spentTotal);
+}
+
+// Price ruler: where cost, ceiling and both sealed bids sit on one scale.
+function priceRulerHTML(event, botA, botB, revealed) {
+  const max = Math.max(event.ceiling, 10);
+  const at = (v) => Math.max(0, Math.min(100, (v / max) * 100));
+  const marker = (bot, bid) => revealed && Number.isInteger(bid)
+    ? `<span class="ruler-marker" style="left:${at(bid)}%;background:${bot.color}" title="${esc(bot.name)} bid ${bid}">${esc(bot.glyph ?? '')}</span>` : '';
+  return `<div class="price-ruler" aria-label="Price ruler from cost to ceiling">
+    <div class="ruler-zone invalid" style="width:${at(event.cost)}%"></div>
+    <div class="ruler-zone valid" style="left:${at(event.cost)}%;width:${at(event.ceiling) - at(event.cost)}%"></div>
+    <span class="ruler-tick" style="left:${at(event.cost)}%">cost ${event.cost}</span>
+    <span class="ruler-tick right" style="left:${at(event.ceiling)}%">ceiling ${event.ceiling}</span>
+    ${marker(botA, event.bids[0])}${marker(botB, event.bids[1])}
+  </div>
+  <div class="ruler-legend"><span class="invalid-key">■ at/below cost = invalid</span><span class="valid-key">■ valid bid zone</span><span>lowest valid bid wins</span></div>`;
+}
+
+// One-bid counterfactual strip: the fork that flips (or most swings) the duel.
+function forkStripHTML(log, botA, botB) {
+  const fork = findBestFork(log, botA, botB);
+  const check = ruleCheckLog(log);
+  const badge = `<span class="rule-badge">✓ RULE CHECK ${check.passed}/${check.total} orders</span>`;
+  if (!fork) return `${badge}<span class="fork-text">No single bid change alters this duel — it was decided by accumulation.</span>`;
+  const names = [botA.name, botB.name];
+  const toText = fork.toBid === null ? 'passes' : `bids ${fork.toBid}`;
+  const fromText = fork.fromBid === null ? 'passed' : `bid ${fork.fromBid}`;
+  return `${badge}<span class="fork-text"><b>WHAT-IF:</b> ${esc(names[fork.bot])} ${toText} on leg ${fork.leg + 1} order ${fork.index + 1} (was: ${fromText})
+    → final ${log.totals[0]}–${log.totals[1]} becomes <b>${fork.totals[0]}–${fork.totals[1]}</b>${fork.flips ? ` — <b>${esc(names[fork.winner])} wins instead</b>` : ''}.
+    One bid can change the duel.</span>`;
 }
 
 function orderCardHTML(event, legLabel) {
@@ -138,7 +204,16 @@ function stateAt(log, position) {
     }
     return n;
   });
-  return { leg, index, event, totals, won, streaks, finished: position >= 60 };
+  const spent = [0, 1].map((seat) => {
+    let n = 0;
+    const upto = position >= 60 ? 60 : position + 1;
+    for (let q = 0; q < upto; q++) {
+      const e = log.legs[q < 30 ? 0 : 1][q % 30];
+      if (e.winnerSeat === seat) n += e.size;
+    }
+    return n;
+  });
+  return { leg, index, event, totals, won, streaks, spent, finished: position >= 60 };
 }
 
 function scoreChartSVG(log, botA, botB, cursor) {
@@ -161,6 +236,23 @@ function scoreChartSVG(log, botA, botB, cursor) {
     <text x="${x(15)}" y="12" class="chart-label">LEG 1</text>
     <text x="${x(45)}" y="12" class="chart-label">LEG 2 · seats swapped</text>
   </svg>`;
+}
+
+// Counterfactual for one order: what the loser needed, what capacity remains.
+function counterfactualLine(event, names) {
+  const left = 30 - event.index - 1;
+  if (event.winnerSeat === -1) {
+    return event.ceiling > event.cost
+      ? ` A bid of ${event.cost + 1} would have taken it for +1.`
+      : '';
+  }
+  const w = event.winnerSeat, l = 1 - w;
+  const capNote = ` ${names[w]} keeps ${event.capacityAfter[w]} capacity for ${left} orders; ${names[l]} keeps ${event.capacityAfter[l]}.`;
+  if (!event.valid[l]) return capNote;
+  const needed = event.bids[0] === event.bids[1] ? event.bids[w] - 1 : event.bids[w] - 1;
+  return needed > event.cost
+    ? ` ${names[l]} at ${needed} would have taken it (+${needed - event.cost}).` + capNote
+    : capNote;
 }
 
 // ---------- Arena ----------
@@ -202,10 +294,12 @@ function renderArena() {
     : position === 0 ? [START_CAPACITY, START_CAPACITY]
     : log.legs[position - 1 < 30 ? 0 : 1][(position - 1) % 30].capacityAfter;
   const wonShown = revealed || s.finished ? s.won : stateAt(log, Math.max(0, position - 1)).won;
+  const spentShown = revealed || s.finished ? s.spent
+    : position === 0 ? [0, 0] : stateAt(log, position - 1).spent;
   paintPanel($('panel-a'), botA, shownTotals[0], capShown[0], position === 0 && !revealed ? 0 : wonShown[0],
-    s.finished && log.winner === 0, s.leg === 1 || s.finished ? '(both legs)' : '(leg 1)', revealed ? s.streaks[0] : 0);
+    s.finished && log.winner === 0, s.leg === 1 || s.finished ? '(both legs)' : '(leg 1)', revealed ? s.streaks[0] : 0, spentShown[0]);
   paintPanel($('panel-b'), botB, shownTotals[1], capShown[1], position === 0 && !revealed ? 0 : wonShown[1],
-    s.finished && log.winner === 1, s.leg === 1 || s.finished ? '(both legs)' : '(leg 1)', revealed ? s.streaks[1] : 0);
+    s.finished && log.winner === 1, s.leg === 1 || s.finished ? '(both legs)' : '(leg 1)', revealed ? s.streaks[1] : 0, spentShown[1]);
 
   $('leg-banner').textContent = s.finished
     ? (log.winner === -1 ? `🤝 Draw ${log.totals[0]} – ${log.totals[1]}` : `🏆 ${names[log.winner]} wins the duel ${log.totals[log.winner]} – ${log.totals[1 - log.winner]}`)
@@ -218,7 +312,7 @@ function renderArena() {
   $('arena-explain').textContent = s.finished
     ? `Final: ${botA.name} ${log.totals[0]} pts (${log.ordersWon[0]} orders) · ${botB.name} ${log.totals[1]} pts (${log.ordersWon[1]} orders). Open Replay with seed “${log.seed}” to walk the identical log #${log.hash} order by order.`
     : revealed
-      ? explainEvent(s.event, names)
+      ? explainEvent(s.event, names) + counterfactualLine(s.event, names)
       : `Both bots see a ${s.event.size}-unit order, ceiling ${s.event.ceiling}, cost ${s.event.cost} — and seal their bids. Reveal to see who undercut whom.`;
   $('progress-label').textContent = s.finished ? 'Duel complete · 60 orders' : `Order ${position + 1} / 60`;
   $('btn-play').textContent = arena.timer ? '⏸ Pause' : '▶ Play duel';
@@ -244,7 +338,9 @@ function renderArena() {
 
   const cursor = s.finished ? 60 : position + (revealed ? 1 : 0);
   $('momentum-chart').innerHTML = scoreChartSVG(log, botA, botB, cursor);
-  $('momentum-note').textContent = `${botA.name} vs ${botB.name} · score after every order · final ${log.totals[0]}–${log.totals[1]}`;
+  $('momentum-note').textContent = `${botA.name} vs ${botB.name} · score after every order`;
+  $('price-ruler').innerHTML = priceRulerHTML(s.event, botA, botB, revealed || s.finished);
+  $('fork-strip').innerHTML = forkStripHTML(log, botA, botB);
 }
 
 function stepArena() {
@@ -313,19 +409,21 @@ function renderReplay() {
   $('replay-seed-big').textContent = log.seed;
   $('replay-hash-big').textContent = `#${log.hash}`;
   $('replay-final-big').textContent = `${log.totals[0]}–${log.totals[1]}${log.winner === -1 ? ' draw' : ` ${names[log.winner]}`}`;
-  paintPanel($('replay-panel-a'), botA, s.totals[0], s.event.capacityAfter[0], s.won[0], false, s.leg === 1 ? '(both legs)' : '(leg 1)', s.streaks[0]);
-  paintPanel($('replay-panel-b'), botB, s.totals[1], s.event.capacityAfter[1], s.won[1], false, s.leg === 1 ? '(both legs)' : '(leg 1)', s.streaks[1]);
+  paintPanel($('replay-panel-a'), botA, s.totals[0], s.event.capacityAfter[0], s.won[0], false, s.leg === 1 ? '(both legs)' : '(leg 1)', s.streaks[0], s.spent[0]);
+  paintPanel($('replay-panel-b'), botB, s.totals[1], s.event.capacityAfter[1], s.won[1], false, s.leg === 1 ? '(both legs)' : '(leg 1)', s.streaks[1], s.spent[1]);
   $('replay-leg').textContent = s.leg === 0
     ? `Leg 1 · ${botA.name} holds seat priority`
     : `Leg 2 · seats swapped · ${botB.name} holds seat priority`;
   $('replay-order').innerHTML = orderCardHTML(s.event, `Leg ${s.leg + 1}`);
   paintBid($('replay-bid-a'), botA, s.event, 0, true);
   paintBid($('replay-bid-b'), botB, s.event, 1, true);
-  $('replay-explain').textContent = explainEvent(s.event, names);
+  $('replay-explain').textContent = explainEvent(s.event, names) + counterfactualLine(s.event, names);
+  $('replay-ruler').innerHTML = priceRulerHTML(s.event, botA, botB, true);
+  $('replay-fork').innerHTML = forkStripHTML(log, botA, botB);
   $('replay-progress').textContent = `Order ${position + 1} / 60 · leg ${s.leg + 1}, order ${s.index + 1} of 30 · running score ${s.totals[0]}–${s.totals[1]}`;
   $('replay-slider').value = position;
   $('replay-chart').innerHTML = scoreChartSVG(log, botA, botB, position + 1);
-  $('replay-why').textContent = explainEvent(s.event, names);
+  $('replay-why').textContent = explainEvent(s.event, names) + counterfactualLine(s.event, names);
   $('replay-causal').innerHTML = causalHTML(s.event, names);
   $('replay-determinism').innerHTML =
     `Seed <b>${esc(log.seed)}</b> + ${esc(botA.name)} vs ${esc(botB.name)} always rebuilds this exact log, hash <b>#${log.hash}</b>. ` +
@@ -345,14 +443,29 @@ function renderLeague(selectedBotId) {
   const count = Number($('league-seeds').value);
   const seeds = seedsNamed('league', count);
   const { rows, duels } = runLeague(bots, seeds);
-  const profiles = profileFieldOverSeeds(bots, seedsNamed('profile', 24));
-  const matrix = headToHeadMatrix(bots, seedsNamed('league', Math.min(count, 24)));
-  leagueState = { rows, duels, profiles, matrix, count };
+  const profiles = bots.map((bot) => profileFromDuels(bot, duels));
+  const matrix = bots.map(() => bots.map(() => ({ wins: 0, draws: 0, played: 0, scoreDiff: 0 })));
+  for (const log of duels) {
+    const i = bots.findIndex((b) => b.id === log.bots[0].id);
+    const j = bots.findIndex((b) => b.id === log.bots[1].id);
+    if (i < 0 || j < 0) continue;
+    matrix[i][j].played++; matrix[j][i].played++;
+    matrix[i][j].scoreDiff += log.totals[0] - log.totals[1];
+    matrix[j][i].scoreDiff += log.totals[1] - log.totals[0];
+    if (log.winner === 0) matrix[i][j].wins++;
+    else if (log.winner === 1) matrix[j][i].wins++;
+    else { matrix[i][j].draws++; matrix[j][i].draws++; }
+  }
+  const elo = eloRatings(bots, duels);
+  const playoff = runPlayoff(rows.slice(0, 4).map((r) => r.bot), seedsNamed('playoff', 12));
+  leagueState = { rows, duels, profiles, matrix, count, elo, playoff };
+  $('league-scale').textContent =
+    `${bots.length} bots · ${duels.length} duels · ${(duels.length * 60).toLocaleString('en-US')} orders · Elo + top-4 playoff`;
   const maxPoints = Math.max(1, ...rows.map((r) => r.points));
   const medals = ['🥇', '🥈', '🥉'];
   $('league-table').innerHTML = `
     <table class="league"><thead><tr>
-      <th>Bot</th><th>Played</th><th>W</th><th>D</th><th>L</th><th>Form</th><th>Streak</th><th>Points</th><th></th><th>Avg score</th><th>For</th><th>Against</th><th>Diff</th>
+      <th>Bot</th><th>Played</th><th>W</th><th>D</th><th>L</th><th>Form</th><th>Streak</th><th>Points</th><th></th><th>Elo</th><th>Avg score</th><th>Diff</th>
     </tr></thead><tbody>
     ${rows.map((r, i) => {
       const f = formAndStreak(r.bot.id, duels);
@@ -363,7 +476,8 @@ function renderLeague(selectedBotId) {
       <td><b>${f.streak}</b></td>
       <td><b>${r.points}</b></td>
       <td><div class="pts-bar"><div class="pts-fill" style="width:${(r.points / maxPoints) * 100}%;background:${r.bot.color}"></div></div></td>
-      <td>${r.averageScore.toFixed(1)}</td><td>${r.scoreFor}</td><td>${r.scoreAgainst}</td>
+      <td><b>${Math.round(leagueState.elo.get(r.bot.id) ?? 1500)}</b></td>
+      <td>${r.averageScore.toFixed(1)}</td>
       <td>${r.scoreFor - r.scoreAgainst >= 0 ? '+' : ''}${r.scoreFor - r.scoreAgainst}</td>
     </tr>`;
     }).join('')}
@@ -372,7 +486,15 @@ function renderLeague(selectedBotId) {
     row.addEventListener('click', () => renderBotDetail(row.dataset.bot)));
   $('league-note').textContent =
     `${duels.length} duels (${bots.length} bots, every pair, ${count} seeds league-1…league-${count}), each played in both seat orders. ` +
-    `Profiles measured separately over 24 seeds against the field. Re-running gives the identical table.`;
+    `Profiles and Elo are measured from these same duels. Re-running gives the identical table.`;
+  const po = leagueState.playoff;
+  const seriesText = (m, label) =>
+    `<span class="playoff-match"><b>${label}</b> ${esc(m.botA.name)} ${m.scoreA}–${m.scoreB} ${esc(m.botB.name)} → <b style="color:${m.winner.color}">${esc(m.winner.name)}</b></span>`;
+  $('playoff-strip').innerHTML =
+    `<span class="playoff-title">🏆 TOP-4 PLAYOFF</span>` +
+    seriesText(po.semi1, 'Semi 1') + seriesText(po.semi2, 'Semi 2') +
+    seriesText(po.final, 'Final') +
+    `<span class="playoff-champion">Champion: <b style="color:${po.champion.color}">${esc(po.champion.glyph ?? '')} ${esc(po.champion.name)}</b> · 12 seeds per series</span>`;
   renderBotDetail(selectedBotId ?? rows[0].bot.id);
   renderMatrix();
 }
@@ -395,7 +517,7 @@ function renderBotDetail(botId) {
       ${stat('capacity stranded', p.averageStranded.toFixed(1))}
       ${stat('thin passes', `${p.passRate}%`)}
     </div>
-    <p class="hint">Measured over ${p.duels} duels (24 seeds × the field). ${esc(bot.name)} wins by ${p.marginShare > 0.35 ? 'keeping margin and letting thin orders go' : p.bidRate > 70 ? 'bidding often and converting capacity into volume' : 'selective timing'}; it strands ${p.averageStranded.toFixed(1)} capacity per leg on average.</p>` : '<p class="hint">Custom bot: profile it from the Developer tab test.</p>'}
+    <p class="hint">Measured over ${p.duels} league duels, same seeds as the table. ${esc(bot.name)} wins by ${p.marginShare > 0.35 ? 'keeping margin and letting thin orders go' : p.bidRate > 70 ? 'bidding often and converting capacity into volume' : 'selective timing'}; it strands ${p.averageStranded.toFixed(1)} capacity per leg on average.</p>` : '<p class="hint">Custom bot: profile it from the Developer tab test.</p>'}
     ${lastDuel ? `<button class="btn small" id="detail-replay">↺ Replay its last league duel (seed ${esc(lastDuel.seed)}, ${esc(lastDuel.bots[0].name)} vs ${esc(lastDuel.bots[1].name)}, ${lastDuel.totals[0]}–${lastDuel.totals[1]})</button>` : ''}`;
   $('detail-replay')?.addEventListener('click', () => {
     $('replay-a').value = lastDuel.bots[0].id;
@@ -434,8 +556,15 @@ function renderCompare() {
   const winnerName = Math.abs(delta) < 0.05 ? 'Dead even'
     : delta > 0 ? `${pair.y.name} is the upgrade (+${delta.toFixed(1)} pts/duel)`
     : `${pair.x.name} still scores more (${delta.toFixed(1)} pts/duel)`;
-  const changed = result.perOpponent.flatMap((row) =>
+  const changedAll = result.perOpponent.flatMap((row) =>
     row.changedOrders.map((c) => ({ ...c, opponent: row.opponent.name })));
+  const swingOf = (c) => {
+    const profit = (bid, winner) => winner === 0 && Number.isInteger(bid) ? bid - 3 * c.size : 0;
+    return Math.abs(profit(c.bidY, c.winnerY) - profit(c.bidX, c.winnerX));
+  };
+  const changed = [...changedAll].sort((a, b) => swingOf(b) - swingOf(a));
+  const flipsToY = changedAll.filter((c) => c.winnerX !== 0 && c.winnerY === 0).length;
+  const flipsFromY = changedAll.filter((c) => c.winnerX === 0 && c.winnerY !== 0).length;
   const maxAvg = Math.max(avgX, avgY, 1);
   const versionCard = (v, total, wins, avg) => `
     <div class="version-card" style="--bot:${v.color}"><h3>${esc(v.glyph ?? '')} ${esc(v.name)}</h3>
@@ -448,7 +577,7 @@ function renderCompare() {
       <div class="compare-vs">VS<br><span class="hint">${esc(winnerName)}<br>${seedCount} seeds × 3 opponents</span></div>
       ${versionCard(pair.y, result.totals.yScore, result.totals.yWins, avgY)}
     </div>
-    <table class="league"><thead><tr><th>Opponent (${seedCount} seeds each)</th><th>${esc(pair.x.name)} pts</th><th>Opp vs X</th><th>X wins</th><th>${esc(pair.y.name)} pts</th><th>Opp vs Y</th><th>Y wins</th><th>Δ total (Y − X)</th><th>Δ / duel</th></tr></thead>
+    <table class="league"><thead><tr><th>Opponent (${seedCount} seeds each)</th><th>${esc(pair.x.name)} pts</th><th>Opp pts</th><th>${esc(pair.x.name)} wins</th><th>${esc(pair.y.name)} pts</th><th>Opp pts</th><th>${esc(pair.y.name)} wins</th><th>Δ total</th><th>Δ / duel</th></tr></thead>
     <tbody>${result.perOpponent.map((row) => `<tr>
       <td><span class="league-bot" style="color:${row.opponent.color}">${esc(row.opponent.glyph ?? '')} ${esc(row.opponent.name)}</span></td>
       <td>${row.xScore}</td><td>${row.oppVsX}</td><td>${row.xWins}/${seedCount}</td>
@@ -457,15 +586,16 @@ function renderCompare() {
       <td>${((row.yScore - row.xScore) / seedCount) >= 0 ? '+' : ''}${((row.yScore - row.xScore) / seedCount).toFixed(1)}</td></tr>`).join('')}
     </tbody></table>
     <div class="changed-list" style="margin-top:14px">
-      <h3>${result.totals.changed} orders where the bid or the winner changed (${(result.totals.changed / (duelsEach * 60) * 100).toFixed(1)}% of all orders)</h3>
+      <h3>${result.totals.changed} orders changed (${(result.totals.changed / (duelsEach * 60) * 100).toFixed(1)}%) · ${flipsToY} flipped to ${esc(pair.y.name)}, ${flipsFromY} flipped away · biggest swings first</h3>
       <table><thead><tr><th>Seed</th><th>Leg</th><th>Order</th><th>Size / ceiling</th><th>vs</th><th>${esc(pair.x.name)} bid → winner</th><th>${esc(pair.y.name)} bid → winner</th></tr></thead>
       <tbody>${changed.slice(0, 40).map((c) => `<tr>
         <td>${esc(c.seed)}</td><td>${c.leg}</td><td>#${c.index + 1}</td><td>${c.size}u / ${c.ceiling}</td><td>${esc(c.opponent)}</td>
         <td><b>${c.bidX ?? 'pass'}</b> → ${c.winnerX === -1 ? 'nobody' : c.winnerX === 0 ? esc(pair.x.name) : esc(c.opponent)}</td>
         <td><b>${c.bidY ?? 'pass'}</b> → ${c.winnerY === -1 ? 'nobody' : c.winnerY === 0 ? esc(pair.y.name) : esc(c.opponent)}</td>
       </tr>`).join('')}</tbody></table>
-      ${changed.length > 40 ? `<p class="hint">Showing first 40 of ${changed.length} changed orders.</p>` : ''}
-    </div>`;
+      ${changed.length > 40 ? `<p class="hint">Showing the 40 biggest swings of ${changed.length} changed orders.</p>` : ''}
+    </div>
+    <div class="dev-strip"><code>bid(state) → integer | null</code><span>Developer tab: copy a bot, validate it against probe states, field-test it over 12 seeds, export/import duel-log JSON with full re-validation.</span><code>state: { orderSize, priceCeiling, cost, ownCapacity, ordersLeft }</code></div>`;
 }
 
 // ---------- Developer ----------

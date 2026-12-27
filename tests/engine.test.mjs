@@ -5,7 +5,8 @@ import assert from 'node:assert/strict';
 import {
   ORDERS_PER_DUEL, START_CAPACITY, generateOrders, judgeBid, runDuel, runLeague, compareVersions,
 } from '../game/src/engine.js';
-import { REFERENCE_BOTS, sprintBot, taktikBot, makeTaktik, margeBot, vaultBot, sniperBot } from '../game/src/bots.js';
+import { REFERENCE_BOTS, sprintBot, taktikBot, makeTaktik, margeBot, vaultBot, sniperBot, ledgerBot, sableBot } from '../game/src/bots.js';
+import { forkDuelAtBid, findBestFork, ruleCheckLog } from '../game/src/counterfactual-and-rule-checks.js';
 
 test('orders: 30 per duel, sizes 1-5, ceilings 8-28', () => {
   for (const seed of ['1', 'arena-7', 'xyz']) {
@@ -90,9 +91,9 @@ test('a crashing or cheating bot cannot break the duel', () => {
 
 test('league: every pair plays, points and averages are consistent', () => {
   const { rows, duels } = runLeague(REFERENCE_BOTS, ['s1', 's2', 's3']);
-  assert.equal(duels.length, 15 * 3);
+  assert.equal(duels.length, 28 * 3);
   for (const row of rows) {
-    assert.equal(row.played, 15);
+    assert.equal(row.played, 21);
     assert.equal(row.wins + row.draws + row.losses, row.played);
     assert.equal(row.points, row.wins * 3 + row.draws);
     assert.ok(Math.abs(row.averageScore - row.scoreFor / row.played) < 1e-9);
@@ -113,7 +114,7 @@ test('version comparison: same opponents and seeds, changed orders listed', () =
 
 // ---- v2: property tests, analysis, custom-bot and log validation ----
 import {
-  profileFieldOverSeeds, headToHeadMatrix, formAndStreak, findTurningPoints,
+  profileFieldOverSeeds, profileFromDuels, eloRatings, runPlayoff, headToHeadMatrix, formAndStreak, findTurningPoints,
   scoreSeries, validateCustomBotFunction, testCustomBotAgainstField, validateDuelLog,
 } from '../game/src/bot-analysis-and-log-validation.js';
 
@@ -169,9 +170,10 @@ test('profiles and matrix are measured, consistent, and distinct', () => {
   }
   const sprint = profiles.find((p) => p.bot.id === 'sprint');
   const marge = profiles.find((p) => p.bot.id === 'marge');
-  assert.ok(sprint.passRate > marge.passRate, 'Sprint passes more thin orders once capacity is spent');
-  assert.ok(sprint.averageStranded < marge.averageStranded, 'Sprint strands less capacity');
+  const ledger = profiles.find((p) => p.bot.id === 'ledger');
   assert.ok(marge.marginShare > sprint.marginShare, 'Marge keeps more margin than Sprint');
+  assert.ok(ledger.averageScore > marge.averageScore, 'Ledger shadow pricing out-scores Marge');
+  assert.equal(REFERENCE_BOTS.length, 8, 'eight reference bots');
   const matrix = headToHeadMatrix(REFERENCE_BOTS, seeds);
   for (let i = 0; i < REFERENCE_BOTS.length; i++) {
     for (let j = 0; j < REFERENCE_BOTS.length; j++) {
@@ -238,4 +240,58 @@ test('tampered or broken duel logs are rejected with named errors', () => {
   const rehashed = structuredClone(log);
   rehashed.seed = 'other-seed';
   assert.equal(validateDuelLog(rehashed).hashOk, false);
+});
+
+test('counterfactual fork: one changed bid re-simulates the rest of the leg', () => {
+  const log = runDuel('arena-278', taktikBot, margeBot);
+  assert.deepEqual(log.totals, [103, 111]);
+  const fork = findBestFork(log, taktikBot, margeBot);
+  assert.ok(fork, 'a flipping fork exists');
+  assert.equal(fork.flips, true);
+  assert.equal(fork.winner, 0, 'loser Taktik flips the duel');
+  const replayed = forkDuelAtBid(log, taktikBot, margeBot,
+    { leg: fork.leg, index: fork.index, bot: fork.bot, bid: fork.toBid });
+  assert.deepEqual(replayed.totals, fork.totals);
+  assert.equal(replayed.winner, fork.winner);
+  // Forking to the original bid reproduces the original totals.
+  const e = log.legs[1][13];
+  const same = forkDuelAtBid(log, taktikBot, margeBot, { leg: 1, index: 13, bot: 0, bid: e.bids[0] });
+  assert.deepEqual(same.totals, log.totals);
+});
+
+test('rule check counts 60/60 and catches tampering', () => {
+  const log = runDuel('arena-278', taktikBot, margeBot);
+  assert.deepEqual(ruleCheckLog(log), { passed: 60, total: 60, ok: true });
+  const bad = structuredClone(log);
+  bad.legs[0][3].profit += 5;
+  assert.equal(ruleCheckLog(bad).ok, false);
+  assert.ok(ruleCheckLog(bad).passed < 60);
+});
+
+test('elo, playoff and league-duel profiles agree with the table', () => {
+  const seeds = Array.from({ length: 24 }, (_, i) => `league-${i + 1}`);
+  const { rows, duels } = runLeague(REFERENCE_BOTS, seeds);
+  assert.equal(duels.length, 672);
+  const elo = eloRatings(REFERENCE_BOTS, duels);
+  assert.equal(elo.size, 8);
+  assert.ok(elo.get(rows[0].bot.id) > 1500, 'champion Elo above start');
+  const profile = profileFromDuels(rows[0].bot, duels);
+  assert.equal(profile.averageScore, rows[0].averageScore);
+  assert.equal(profile.duels, rows[0].played);
+  const playoff = runPlayoff(rows.slice(0, 4).map((r) => r.bot),
+    Array.from({ length: 12 }, (_, i) => `playoff-${i + 1}`));
+  assert.ok(rows.slice(0, 4).some((r) => r.bot.id === playoff.champion.id));
+  assert.equal(playoff.final.winner.id, playoff.champion.id);
+  const again = runPlayoff(rows.slice(0, 4).map((r) => r.bot),
+    Array.from({ length: 12 }, (_, i) => `playoff-${i + 1}`));
+  assert.equal(again.champion.id, playoff.champion.id, 'playoff deterministic');
+});
+
+test('ledger and sable are deterministic and competitive', () => {
+  for (const bot of [ledgerBot, sableBot]) {
+    const a = runDuel('det-1', bot, margeBot);
+    const b = runDuel('det-1', bot, margeBot);
+    assert.equal(a.hash, b.hash);
+    assert.ok(validateDuelLog(a).ok);
+  }
 });
