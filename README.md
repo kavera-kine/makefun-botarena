@@ -33,16 +33,26 @@ browsers do not load ES modules from `file://` pages.
 
 ## Screens
 
-1. **Arena** — pick two bots and a seed, watch the duel order by order with
-   sealed-bid reveals, capacity bars, running score, play/pause/step/back.
-2. **Replay** — load any duel from its seed, scrub all 60 orders, read why
-   each order went the way it did, verify the log hash by re-running.
-3. **Leaderboard** — round-robin league over all built-in bots and a seed
-   set: wins/draws/losses, league points (3/1), average score.
+1. **Arena** — pick two bots and a seed, watch the duel order by order:
+   score-race bar, sealed-bid reveals with profit pops, capacity pips,
+   streaks, momentum chart, play/pause/step/back (space and arrow keys too).
+   Bot panels carry measured profiles (bid rate, margin kept, win rate over
+   24 seeds against the field).
+2. **Replay** — seed and log hash in a large banner, scrub all 60 orders on
+   a timeline with a score chart, jump to turning points (lead changes,
+   biggest swing, final order), read a causal breakdown of every order, and
+   verify determinism by re-running the duel and comparing hashes.
+3. **Leaderboard** — multi-seed round-robin league (12/24/48 seeds):
+   wins/draws/losses, form, streaks, points, average score; click any bot
+   for its measured profile (strategy, weakness, margin, capacity
+   efficiency, stranded capacity) and a head-to-head win matrix.
 4. **Version compare** — two versions of one bot against the same three
-   opponents on the same seeds, with every order whose outcome changed.
-5. **Developer** — the bot interface, add your own bot live, and duel-log
-   JSON export/import with hash verification.
+   opponents on the same seeds (12/24/48), with per-opponent and per-duel
+   deltas and every order whose bid or winner changed.
+5. **Developer** — the bot interface with copyable examples, custom-bot
+   validation against probe states with named errors, a field test over
+   12 seeds before the bot joins the arena, and duel-log JSON export/import
+   where import re-validates every event against the rules and the hash.
 
 ## The bot interface
 

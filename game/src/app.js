@@ -1,55 +1,92 @@
-// BotArena UI: five screens (Arena, Replay, Leaderboard, Version compare,
-// Developer) driven entirely by the pure engine in engine.js. No network.
-import { runDuel, runLeague, compareVersions, explainEvent, logHash, START_CAPACITY } from './engine.js';
+// BotArena UI: five screens driven entirely by the pure engine.
+// Arena (live duel) · Replay (seed/hash banner, turning points, causal why) ·
+// Leaderboard (multi-seed league, bot profiles, head-to-head matrix) ·
+// Version compare (multi-seed deltas) · Developer (bid(state) interface,
+// custom-bot validation + field test, duel-log export/import). No network.
+import { runDuel, runLeague, compareVersions, explainEvent, START_CAPACITY } from './engine.js';
 import { REFERENCE_BOTS, VERSION_PAIRS } from './bots.js';
+import {
+  profileFieldOverSeeds, headToHeadMatrix, formAndStreak, findTurningPoints,
+  scoreSeries, validateCustomBotFunction, testCustomBotAgainstField, validateDuelLog,
+} from './bot-analysis-and-log-validation.js';
 
 const $ = (id) => document.getElementById(id);
 const bots = [...REFERENCE_BOTS];
 const botById = (id) => bots.find((b) => b.id === id) ?? bots[0];
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const seedsNamed = (prefix, n) => Array.from({ length: n }, (_, i) => `${prefix}-${i + 1}`);
+
+// Cached multi-seed profiles power the bot panels and leaderboard detail.
+let profileCache = null;
+function fieldProfiles() {
+  if (!profileCache) profileCache = profileFieldOverSeeds(REFERENCE_BOTS, seedsNamed('profile', 24));
+  return profileCache;
+}
+const profileOf = (bot) => fieldProfiles().find((p) => p.bot.id === bot.id);
 
 // ---------- shared rendering ----------
 function fillBotSelect(select, selectedId) {
   select.innerHTML = bots.map((b) => `<option value="${esc(b.id)}">${esc(b.name)}</option>`).join('');
-  select.value = selectedId;
+  select.value = bots.some((b) => b.id === selectedId) ? selectedId : bots[0].id;
 }
 
-function botPanelHTML(bot, score, capacity, won, extraLabel) {
+function profileBarsHTML(bot) {
+  const p = profileOf(bot);
+  if (!p) return `<div class="profile-bars"><div class="pb-note">custom bot — test it on the Developer tab</div></div>`;
+  const bar = (label, value, text) => `
+    <div class="pb-row"><span>${label}</span>
+      <div class="pb-track"><div class="pb-fill" style="width:${Math.max(0, Math.min(100, value))}%"></div></div>
+      <b>${text}</b></div>`;
+  return `<div class="profile-bars" title="Measured over 24 seeds against the field">
+    ${bar('Bid rate', p.bidRate, `${p.bidRate}% bids`)}
+    ${bar('Margin kept', p.marginShare * 100, `${Math.round(p.marginShare * 100)}%`)}
+    ${bar('Win rate', p.winRate, `${p.winRate}%`)}
+  </div>`;
+}
+
+function botPanelHTML(bot, score, capacity, won, streak, extraLabel) {
   const pct = Math.max(0, Math.min(100, (capacity / START_CAPACITY) * 100));
+  const pips = Array.from({ length: START_CAPACITY }, (_, i) =>
+    `<span class="cap-pip ${i < capacity ? 'full' : ''}"></span>`).join('');
   return `
     <div class="bot-avatar">${esc(bot.glyph ?? 'B')}</div>
-    <h3 class="bot-name">${esc(bot.name)}</h3>
+    <h3 class="bot-name">${esc(bot.name)} ${streak >= 3 ? '<span class="streak">🔥' + streak + '</span>' : ''}</h3>
     <p class="bot-tag">${esc(bot.tagline ?? '')}</p>
     <div class="bot-score">${score}</div>
     <div class="bot-score-label">points ${extraLabel ?? ''}</div>
     <div class="cap-row">
       <div class="cap-head"><span>Capacity</span><span>${capacity} / ${START_CAPACITY}</span></div>
       <div class="cap-bar"><div class="cap-fill" style="width:${pct}%"></div></div>
+      <div class="cap-pips">${pips}</div>
     </div>
     <div class="bot-stats">
       <div><b>${won}</b><span>orders won</span></div>
       <div><b>${START_CAPACITY - capacity}</b><span>capacity spent</span></div>
-    </div>`;
+      <div><b>${capacity ? (score / Math.max(1, START_CAPACITY - capacity)).toFixed(1) : '—'}</b><span>pts / capacity</span></div>
+    </div>
+    ${profileBarsHTML(bot)}`;
 }
 
-function paintPanel(el, bot, score, capacity, won, glow, extraLabel) {
+function paintPanel(el, bot, score, capacity, won, glow, extraLabel, streak = 0) {
   el.style.setProperty('--bot', bot.color ?? '#4dd8ff');
   el.classList.toggle('winner-glow', Boolean(glow));
-  el.innerHTML = botPanelHTML(bot, score, capacity, won, extraLabel);
+  el.innerHTML = botPanelHTML(bot, score, capacity, won, streak, extraLabel);
 }
 
 function orderCardHTML(event, legLabel) {
   const crates = '▦'.repeat(event.size) + '▢'.repeat(5 - event.size);
+  const headroom = event.ceiling - event.cost;
+  const heat = headroom >= 12 ? '🔥 fat margin' : headroom >= 5 ? 'workable margin' : headroom >= 1 ? 'thin margin' : 'no valid bid exists';
   return `
     <div class="order-title">${legLabel} · order ${event.index + 1} of 30</div>
     <div class="order-crates" aria-label="${event.size} capacity units">${crates}</div>
     <div class="order-meta">${event.size} unit${event.size > 1 ? 's' : ''} · ceiling <span class="ceil">${event.ceiling} pts</span>
-      <span class="cost">· cost ${event.cost} pts</span></div>`;
+      <span class="cost">· cost ${event.cost} pts</span> · <span class="heat">${heat}</span></div>`;
 }
 
 function bidCardHTML(bot, event, seat, revealed) {
   if (!revealed) {
-    return `<div class="bid-who">${esc(bot.name)}</div><div class="bid-value">•••</div><div class="bid-note">bid sealed</div>`;
+    return `<div class="bid-who">${esc(bot.name)}</div><div class="bid-value sealed">•••</div><div class="bid-note">🔒 bid sealed</div>`;
   }
   const bid = event.bids[seat];
   const won = event.winnerSeat === seat;
@@ -58,14 +95,16 @@ function bidCardHTML(bot, event, seat, revealed) {
     : !event.valid[seat]
       ? `invalid — ${event.reasons[seat].replaceAll('-', ' ')}`
       : won
-        ? `wins · profit +${event.profit}`
+        ? `🏆 wins · profit +${event.profit}`
         : 'valid, outbid';
   return `<div class="bid-who">${esc(bot.name)}</div>
     <div class="bid-value">${bid === null || bid === undefined ? '—' : bid}</div>
-    <div class="bid-note ${won ? 'profit' : ''}">${note}</div>`;
+    <div class="bid-note ${won ? 'profit' : ''}">${note}</div>
+    ${won ? `<div class="profit-pop">+${event.profit}</div>` : ''}`;
 }
 
 function paintBid(el, bot, event, seat, revealed) {
+  el.style.setProperty('--bot', bot.color ?? '#4dd8ff');
   el.className = 'bid-card' + (revealed ? ' revealed' : '') +
     (revealed && event.winnerSeat === seat ? ' won' : '') +
     (revealed && event.winnerSeat !== -1 && event.winnerSeat !== seat ? ' lost' : '') +
@@ -73,8 +112,7 @@ function paintBid(el, bot, event, seat, revealed) {
   el.innerHTML = bidCardHTML(bot, event, seat, revealed);
 }
 
-// Duel state at a flattened position: positions 0..59 walk leg 1 then leg 2;
-// position 60 is the final result. `revealed` shows the current bids.
+// Duel state at a flattened position: 0..59 walk leg 1 then leg 2, 60 = final.
 function stateAt(log, position) {
   const leg = position < 30 ? 0 : 1;
   const index = Math.min(29, position % 30);
@@ -92,7 +130,37 @@ function stateAt(log, position) {
     for (let p = 0; p < upto; p++) if (log.legs[p < 30 ? 0 : 1][p % 30].winnerSeat === seat) n++;
     return n;
   });
-  return { leg, index, event, totals, won, finished: position >= 60 };
+  const streaks = [0, 1].map((seat) => {
+    let n = 0;
+    for (let p = Math.min(59, position); p >= 0; p--) {
+      if (log.legs[p < 30 ? 0 : 1][p % 30].winnerSeat === seat) n++;
+      else break;
+    }
+    return n;
+  });
+  return { leg, index, event, totals, won, streaks, finished: position >= 60 };
+}
+
+function scoreChartSVG(log, botA, botB, cursor) {
+  const [sa, sb] = scoreSeries(log);
+  const max = Math.max(10, ...sa, ...sb);
+  const W = 640, H = 92, pad = 6;
+  const x = (i) => pad + (i / 60) * (W - pad * 2);
+  const y = (v) => H - pad - (v / max) * (H - pad * 2);
+  const line = (s) => s.map((v, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(' ');
+  const area = (s) => `${line(s)} L${x(60)},${y(0)} L${x(0)},${y(0)} Z`;
+  return `<svg class="score-chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Score over 60 orders">
+    <line x1="${x(30)}" y1="0" x2="${x(30)}" y2="${H}" class="chart-leg-split"/>
+    <path d="${area(sa)}" fill="${botA.color}" opacity="0.14"/>
+    <path d="${area(sb)}" fill="${botB.color}" opacity="0.14"/>
+    <path d="${line(sa)}" fill="none" stroke="${botA.color}" stroke-width="2.5"/>
+    <path d="${line(sb)}" fill="none" stroke="${botB.color}" stroke-width="2.5"/>
+    ${cursor !== undefined ? `<line x1="${x(cursor)}" y1="0" x2="${x(cursor)}" y2="${H}" class="chart-cursor"/>
+    <circle cx="${x(cursor)}" cy="${y(sa[cursor])}" r="4" fill="${botA.color}"/>
+    <circle cx="${x(cursor)}" cy="${y(sb[cursor])}" r="4" fill="${botB.color}"/>` : ''}
+    <text x="${x(15)}" y="12" class="chart-label">LEG 1</text>
+    <text x="${x(45)}" y="12" class="chart-label">LEG 2 · seats swapped</text>
+  </svg>`;
 }
 
 // ---------- Arena ----------
@@ -101,7 +169,7 @@ const arena = { log: null, botA: null, botB: null, position: 0, revealed: false,
 function newDuel() {
   arena.botA = botById($('arena-a').value);
   arena.botB = botById($('arena-b').value);
-  arena.log = runDuel($('arena-seed').value.trim() || 'arena-7', arena.botA, arena.botB);
+  arena.log = runDuel($('arena-seed').value.trim() || 'arena-278', arena.botA, arena.botB);
   arena.position = 0;
   arena.revealed = false;
   stopPlay();
@@ -115,12 +183,32 @@ function renderArena() {
   $('arena-seed-chip').innerHTML = `seed <b>${esc(log.seed)}</b>`;
   $('arena-hash-chip').innerHTML = `log #<b>${log.hash}</b>`;
 
+  const shownTotals = revealed || s.finished ? s.totals
+    : stateAt(log, Math.max(0, position - 1)).totals.map((t, seat) =>
+        position === 0 ? 0 : t);
+  const raceTotal = Math.max(1, shownTotals[0] + shownTotals[1]);
+  const lead = shownTotals[0] - shownTotals[1];
+  $('score-race').innerHTML = `
+    <span class="race-name" style="color:${botA.color}">${esc(botA.glyph ?? '')} ${esc(botA.name)} <b>${shownTotals[0]}</b></span>
+    <div class="race-track">
+      <div class="race-fill left" style="width:${(shownTotals[0] / raceTotal) * 100}%;background:${botA.color}"></div>
+      <div class="race-fill right" style="width:${(shownTotals[1] / raceTotal) * 100}%;background:${botB.color}"></div>
+      <span class="race-lead">${lead === 0 ? 'dead even' : `${esc(names[lead > 0 ? 0 : 1])} +${Math.abs(lead)}`}</span>
+    </div>
+    <span class="race-name right" style="color:${botB.color}"><b>${shownTotals[1]}</b> ${esc(botB.name)} ${esc(botB.glyph ?? '')}</span>`;
+
   const cap = s.finished ? log.legs[1].at(-1).capacityAfter : s.event.capacityAfter;
-  paintPanel($('panel-a'), botA, s.totals[0], cap[0], s.won[0], s.finished && log.winner === 0, s.leg === 1 || s.finished ? '(both legs)' : '(leg 1)');
-  paintPanel($('panel-b'), botB, s.totals[1], cap[1], s.won[1], s.finished && log.winner === 1, s.leg === 1 || s.finished ? '(both legs)' : '(leg 1)');
+  const capShown = revealed || s.finished ? cap
+    : position === 0 ? [START_CAPACITY, START_CAPACITY]
+    : log.legs[position - 1 < 30 ? 0 : 1][(position - 1) % 30].capacityAfter;
+  const wonShown = revealed || s.finished ? s.won : stateAt(log, Math.max(0, position - 1)).won;
+  paintPanel($('panel-a'), botA, shownTotals[0], capShown[0], position === 0 && !revealed ? 0 : wonShown[0],
+    s.finished && log.winner === 0, s.leg === 1 || s.finished ? '(both legs)' : '(leg 1)', revealed ? s.streaks[0] : 0);
+  paintPanel($('panel-b'), botB, shownTotals[1], capShown[1], position === 0 && !revealed ? 0 : wonShown[1],
+    s.finished && log.winner === 1, s.leg === 1 || s.finished ? '(both legs)' : '(leg 1)', revealed ? s.streaks[1] : 0);
 
   $('leg-banner').textContent = s.finished
-    ? (log.winner === -1 ? `Draw ${log.totals[0]} – ${log.totals[1]}` : `${names[log.winner]} wins the duel ${log.totals[log.winner]} – ${log.totals[1 - log.winner]}`)
+    ? (log.winner === -1 ? `🤝 Draw ${log.totals[0]} – ${log.totals[1]}` : `🏆 ${names[log.winner]} wins the duel ${log.totals[log.winner]} – ${log.totals[1 - log.winner]}`)
     : s.leg === 0
       ? `Leg 1 · ${botA.name} holds seat priority`
       : `Leg 2 · seats swapped · ${botB.name} holds seat priority`;
@@ -128,12 +216,13 @@ function renderArena() {
   paintBid($('bid-a'), botA, s.event, 0, revealed || s.finished);
   paintBid($('bid-b'), botB, s.event, 1, revealed || s.finished);
   $('arena-explain').textContent = s.finished
-    ? `Final: ${botA.name} ${log.totals[0]} pts (${log.ordersWon[0]} orders) · ${botB.name} ${log.totals[1]} pts (${log.ordersWon[1]} orders). Replay seed “${log.seed}” to see the identical log #${log.hash}.`
+    ? `Final: ${botA.name} ${log.totals[0]} pts (${log.ordersWon[0]} orders) · ${botB.name} ${log.totals[1]} pts (${log.ordersWon[1]} orders). Open Replay with seed “${log.seed}” to walk the identical log #${log.hash} order by order.`
     : revealed
       ? explainEvent(s.event, names)
-      : `Both bots see a ${s.event.size}-unit order with a ${s.event.ceiling}-point ceiling and seal their bids. Step or play to reveal.`;
+      : `Both bots see a ${s.event.size}-unit order, ceiling ${s.event.ceiling}, cost ${s.event.cost} — and seal their bids. Reveal to see who undercut whom.`;
   $('progress-label').textContent = s.finished ? 'Duel complete · 60 orders' : `Order ${position + 1} / 60`;
-  $('btn-play').textContent = arena.timer ? '⏸ Pause' : '▶ Play';
+  $('btn-play').textContent = arena.timer ? '⏸ Pause' : '▶ Play duel';
+  $('btn-step').textContent = s.finished ? 'Done' : revealed ? 'Next order ⏭' : 'Reveal bids ⏭';
 
   $('order-track').innerHTML = log.legs.flatMap((legEvents, leg) =>
     legEvents.map((e, i) => {
@@ -141,17 +230,21 @@ function renderArena() {
       const color = p < position || (p === position && revealed)
         ? (e.winnerSeat === 0 ? botA.color : e.winnerSeat === 1 ? botB.color : '#3a4670')
         : 'transparent';
-      return `<span class="track-dot ${leg === 1 ? 'leg2' : ''} ${p === position && !s.finished ? 'current' : ''}" style="background:${color}" title="Leg ${leg + 1} order ${i + 1}"></span>`;
+      return `<span class="track-dot ${leg === 1 ? 'leg2' : ''} ${p === position && !s.finished ? 'current' : ''}" style="background:${color}" title="Leg ${leg + 1} order ${i + 1}${e.winnerSeat === -1 ? ' · nobody' : ` · ${esc(names[e.winnerSeat])} +${e.profit}`}"></span>`;
     }),
   ).join('');
 
   const recent = [];
-  for (let p = Math.max(0, position - 3); p <= Math.min(59, position); p++) {
+  for (let p = Math.max(0, position - 4); p <= Math.min(59, position); p++) {
     if (p === position && !revealed && !s.finished) continue;
     const e = log.legs[p < 30 ? 0 : 1][p % 30];
-    recent.push(`<span>L${(p < 30 ? 0 : 1) + 1}#${(p % 30) + 1} <b>${e.winnerSeat === -1 ? 'nobody' : esc(names[e.winnerSeat])}</b>${e.winnerSeat === -1 ? '' : ` +${e.profit}`}</span>`);
+    recent.push(`<span>L${(p < 30 ? 0 : 1) + 1}#${(p % 30) + 1} <b style="color:${e.winnerSeat === -1 ? 'inherit' : (e.winnerSeat === 0 ? botA.color : botB.color)}">${e.winnerSeat === -1 ? 'nobody' : esc(names[e.winnerSeat])}</b>${e.winnerSeat === -1 ? '' : ` +${e.profit}`}</span>`);
   }
-  $('log-strip').innerHTML = `<span><b>Recent orders</b></span>` + (recent.join('') || '<span>none yet</span>');
+  $('log-strip').innerHTML = `<span><b>Recent orders</b></span>` + (recent.join('') || '<span>none yet — reveal the first bids</span>');
+
+  const cursor = s.finished ? 60 : position + (revealed ? 1 : 0);
+  $('momentum-chart').innerHTML = scoreChartSVG(log, botA, botB, cursor);
+  $('momentum-note').textContent = `${botA.name} vs ${botB.name} · score after every order · final ${log.totals[0]}–${log.totals[1]}`;
 }
 
 function stepArena() {
@@ -180,93 +273,191 @@ function togglePlay() {
 }
 
 // ---------- Replay ----------
-const replay = { log: null, botA: null, botB: null, position: 0 };
+const replay = { log: null, botA: null, botB: null, position: 0, imported: false };
 
 function loadReplay(logOverride) {
-  replay.botA = botById($('replay-a').value);
-  replay.botB = botById($('replay-b').value);
-  replay.log = logOverride ?? runDuel($('replay-seed').value.trim() || 'arena-7', replay.botA, replay.botB);
+  replay.imported = Boolean(logOverride);
   if (logOverride) {
+    replay.log = logOverride;
     replay.botA = { ...botById(logOverride.bots[0].id), name: logOverride.bots[0].name };
     replay.botB = { ...botById(logOverride.bots[1].id), name: logOverride.bots[1].name };
     $('replay-seed').value = logOverride.seed;
+  } else {
+    replay.botA = botById($('replay-a').value);
+    replay.botB = botById($('replay-b').value);
+    replay.log = runDuel($('replay-seed').value.trim() || 'arena-278', replay.botA, replay.botB);
   }
-  replay.position = Number($('replay-slider').value) || 0;
+  replay.position = Math.min(59, Number($('replay-slider').value) || 0);
   $('replay-verify-result').textContent = '';
   renderReplay();
+}
+
+function causalHTML(event, names) {
+  const row = (seat) => {
+    const bid = event.bids[seat];
+    const verdict = bid === null || bid === undefined ? 'passed — chose not to bid'
+      : !event.valid[seat] ? `invalid (${event.reasons[seat].replaceAll('-', ' ')}) — treated as a pass`
+      : event.winnerSeat === seat ? `valid and lowest — wins, profit ${bid} − ${event.cost} = +${event.profit}`
+      : bid === event.bids[event.winnerSeat] ? 'valid, equal bid — seat priority went the other way' : `valid but higher — outbid by ${bid - event.bids[event.winnerSeat]}`;
+    return `<div class="causal-row"><span>${esc(names[seat])}</span><b>${bid ?? '—'}</b><span>${verdict}</span></div>`;
+  };
+  return `<div class="causal-head">Order ${event.index + 1}: ${event.size} units · ceiling ${event.ceiling} · cost ${event.cost} · headroom ${event.ceiling - event.cost}</div>
+    ${row(0)}${row(1)}
+    <div class="causal-foot">Capacity after: ${names[0]} ${event.capacityAfter[0]} · ${names[1]} ${event.capacityAfter[1]}</div>`;
 }
 
 function renderReplay() {
   const { log, botA, botB, position } = replay;
   const s = stateAt(log, position);
   const names = [botA.name, botB.name];
-  $('replay-seed-chip').innerHTML = `seed <b>${esc(log.seed)}</b>`;
-  $('replay-hash-chip').innerHTML = `log hash <b>#${log.hash}</b>`;
-  paintPanel($('replay-panel-a'), botA, s.totals[0], s.event.capacityAfter[0], s.won[0], false, s.leg === 1 ? '(both legs)' : '(leg 1)');
-  paintPanel($('replay-panel-b'), botB, s.totals[1], s.event.capacityAfter[1], s.won[1], false, s.leg === 1 ? '(both legs)' : '(leg 1)');
+  $('replay-seed-big').textContent = log.seed;
+  $('replay-hash-big').textContent = `#${log.hash}`;
+  $('replay-final-big').textContent = `${log.totals[0]}–${log.totals[1]}${log.winner === -1 ? ' draw' : ` ${names[log.winner]}`}`;
+  paintPanel($('replay-panel-a'), botA, s.totals[0], s.event.capacityAfter[0], s.won[0], false, s.leg === 1 ? '(both legs)' : '(leg 1)', s.streaks[0]);
+  paintPanel($('replay-panel-b'), botB, s.totals[1], s.event.capacityAfter[1], s.won[1], false, s.leg === 1 ? '(both legs)' : '(leg 1)', s.streaks[1]);
   $('replay-leg').textContent = s.leg === 0
     ? `Leg 1 · ${botA.name} holds seat priority`
     : `Leg 2 · seats swapped · ${botB.name} holds seat priority`;
   $('replay-order').innerHTML = orderCardHTML(s.event, `Leg ${s.leg + 1}`);
   paintBid($('replay-bid-a'), botA, s.event, 0, true);
   paintBid($('replay-bid-b'), botB, s.event, 1, true);
-  $('replay-progress').textContent = `Order ${position + 1} / 60 · leg ${s.leg + 1}, order ${s.index + 1} of 30`;
+  $('replay-explain').textContent = explainEvent(s.event, names);
+  $('replay-progress').textContent = `Order ${position + 1} / 60 · leg ${s.leg + 1}, order ${s.index + 1} of 30 · running score ${s.totals[0]}–${s.totals[1]}`;
   $('replay-slider').value = position;
+  $('replay-chart').innerHTML = scoreChartSVG(log, botA, botB, position + 1);
   $('replay-why').textContent = explainEvent(s.event, names);
+  $('replay-causal').innerHTML = causalHTML(s.event, names);
   $('replay-determinism').innerHTML =
     `Seed <b>${esc(log.seed)}</b> + ${esc(botA.name)} vs ${esc(botB.name)} always rebuilds this exact log, hash <b>#${log.hash}</b>. ` +
-    `Final score ${log.totals[0]} – ${log.totals[1]}${log.winner === -1 ? ' (draw)' : `, ${esc(names[log.winner])} wins`}.`;
+    `Final score ${log.totals[0]} – ${log.totals[1]}${log.winner === -1 ? ' (draw)' : `, ${esc(names[log.winner])} wins`}.` +
+    (replay.imported ? ' This log was imported and re-validated event by event.' : '');
+  $('turning-points').innerHTML = `<span class="turning-label">Jump to:</span>` +
+    findTurningPoints(log).map((pt) =>
+      `<button class="btn small turning ${pt.position === position ? 'active' : ''}" data-pos="${pt.position}" title="${esc(pt.label)}">${pt.kind === 'biggest-swing' ? '💥' : pt.kind === 'lead-change' ? '🔀' : '🏁'} #${pt.position + 1} ${esc(pt.label)}</button>`,
+    ).join('');
+  $('turning-points').querySelectorAll('[data-pos]').forEach((btn) =>
+    btn.addEventListener('click', () => { replay.position = Number(btn.dataset.pos); renderReplay(); }));
 }
 
 // ---------- Leaderboard ----------
-function renderLeague() {
+let leagueState = null;
+function renderLeague(selectedBotId) {
   const count = Number($('league-seeds').value);
-  const seeds = Array.from({ length: count }, (_, i) => `league-${i + 1}`);
+  const seeds = seedsNamed('league', count);
   const { rows, duels } = runLeague(bots, seeds);
+  const profiles = profileFieldOverSeeds(bots, seedsNamed('profile', 24));
+  const matrix = headToHeadMatrix(bots, seedsNamed('league', Math.min(count, 24)));
+  leagueState = { rows, duels, profiles, matrix, count };
   const maxPoints = Math.max(1, ...rows.map((r) => r.points));
+  const medals = ['🥇', '🥈', '🥉'];
   $('league-table').innerHTML = `
     <table class="league"><thead><tr>
-      <th>Bot</th><th>Played</th><th>W</th><th>D</th><th>L</th><th>Points</th><th></th><th>Avg score</th><th>For</th><th>Against</th>
+      <th>Bot</th><th>Played</th><th>W</th><th>D</th><th>L</th><th>Form</th><th>Streak</th><th>Points</th><th></th><th>Avg score</th><th>For</th><th>Against</th><th>Diff</th>
     </tr></thead><tbody>
-    ${rows.map((r, i) => `<tr class="${i === 0 ? 'champion' : ''}">
-      <td><span class="rank-badge">${i + 1}</span><span class="league-bot" style="color:${r.bot.color}">${esc(r.bot.glyph ?? '')} ${esc(r.bot.name)}</span></td>
+    ${rows.map((r, i) => {
+      const f = formAndStreak(r.bot.id, duels);
+      return `<tr class="${i === 0 ? 'champion' : ''} league-row" data-bot="${esc(r.bot.id)}" title="Click for ${esc(r.bot.name)} profile">
+      <td><span class="rank-badge">${medals[i] ?? i + 1}</span><span class="league-bot" style="color:${r.bot.color}">${esc(r.bot.glyph ?? '')} ${esc(r.bot.name)}</span></td>
       <td>${r.played}</td><td>${r.wins}</td><td>${r.draws}</td><td>${r.losses}</td>
+      <td class="form-cell">${f.form.map((x) => `<span class="form-dot form-${x}">${x}</span>`).join('')}</td>
+      <td><b>${f.streak}</b></td>
       <td><b>${r.points}</b></td>
       <td><div class="pts-bar"><div class="pts-fill" style="width:${(r.points / maxPoints) * 100}%;background:${r.bot.color}"></div></div></td>
       <td>${r.averageScore.toFixed(1)}</td><td>${r.scoreFor}</td><td>${r.scoreAgainst}</td>
-    </tr>`).join('')}
+      <td>${r.scoreFor - r.scoreAgainst >= 0 ? '+' : ''}${r.scoreFor - r.scoreAgainst}</td>
+    </tr>`;
+    }).join('')}
     </tbody></table>`;
+  $('league-table').querySelectorAll('.league-row').forEach((row) =>
+    row.addEventListener('click', () => renderBotDetail(row.dataset.bot)));
   $('league-note').textContent =
     `${duels.length} duels (${bots.length} bots, every pair, ${count} seeds league-1…league-${count}), each played in both seat orders. ` +
-    `Re-running gives the identical table: the league is as deterministic as a single duel.`;
+    `Profiles measured separately over 24 seeds against the field. Re-running gives the identical table.`;
+  renderBotDetail(selectedBotId ?? rows[0].bot.id);
+  renderMatrix();
+}
+
+function renderBotDetail(botId) {
+  if (!leagueState) return;
+  const bot = botById(botId);
+  const p = leagueState.profiles.find((x) => x.bot.id === botId);
+  const lastDuel = [...leagueState.duels].reverse().find((d) => d.bots.some((b) => b.id === botId));
+  const stat = (label, value) => `<div class="detail-stat"><b>${value}</b><span>${label}</span></div>`;
+  $('bot-detail').innerHTML = `
+    <h3 style="color:${bot.color}">${esc(bot.glyph ?? '')} ${esc(bot.name)} — profile</h3>
+    <p class="detail-strategy"><b>Strategy:</b> ${esc(bot.strategy ?? bot.tagline ?? '')}<br>
+    <b>Weakness:</b> ${esc(bot.weakness ?? '—')}</p>
+    ${p ? `<div class="detail-stats">
+      ${stat('win rate', `${p.winRate}%`)}${stat('avg score', p.averageScore.toFixed(1))}
+      ${stat('bids placed', `${p.bidRate}%`)}${stat('orders won', `${p.orderWinRate}%`)}
+      ${stat('margin kept', `${Math.round(p.marginShare * 100)}%`)}
+      ${stat('pts / capacity', p.profitPerCapacity.toFixed(2))}
+      ${stat('capacity stranded', p.averageStranded.toFixed(1))}
+      ${stat('thin passes', `${p.passRate}%`)}
+    </div>
+    <p class="hint">Measured over ${p.duels} duels (24 seeds × the field). ${esc(bot.name)} wins by ${p.marginShare > 0.35 ? 'keeping margin and letting thin orders go' : p.bidRate > 70 ? 'bidding often and converting capacity into volume' : 'selective timing'}; it strands ${p.averageStranded.toFixed(1)} capacity per leg on average.</p>` : '<p class="hint">Custom bot: profile it from the Developer tab test.</p>'}
+    ${lastDuel ? `<button class="btn small" id="detail-replay">↺ Replay its last league duel (seed ${esc(lastDuel.seed)}, ${esc(lastDuel.bots[0].name)} vs ${esc(lastDuel.bots[1].name)}, ${lastDuel.totals[0]}–${lastDuel.totals[1]})</button>` : ''}`;
+  $('detail-replay')?.addEventListener('click', () => {
+    $('replay-a').value = lastDuel.bots[0].id;
+    $('replay-b').value = lastDuel.bots[1].id;
+    $('replay-seed').value = lastDuel.seed;
+    $('replay-slider').value = 0;
+    loadReplay();
+    showScreen('replay');
+  });
+}
+
+function renderMatrix() {
+  if (!leagueState) return;
+  const { matrix } = leagueState;
+  $('matrix-card').innerHTML = `
+    <h3>Head-to-head wins (row beats column)</h3>
+    <table class="matrix"><thead><tr><th></th>${bots.map((b) => `<th style="color:${b.color}">${esc(b.glyph ?? '')}</th>`).join('')}</tr></thead>
+    <tbody>${bots.map((rowBot, i) => `<tr><th style="color:${rowBot.color}">${esc(rowBot.glyph ?? '')} ${esc(rowBot.name)}</th>
+      ${bots.map((colBot, j) => i === j ? '<td class="matrix-self">—</td>'
+        : `<td class="${matrix[i][j].wins > matrix[j][i].wins ? 'matrix-win' : matrix[i][j].wins < matrix[j][i].wins ? 'matrix-lose' : ''}" title="${esc(rowBot.name)} vs ${esc(colBot.name)}: ${matrix[i][j].wins}W ${matrix[i][j].draws}D ${matrix[j][i].wins}L, score diff ${matrix[i][j].scoreDiff >= 0 ? '+' : ''}${matrix[i][j].scoreDiff}">${matrix[i][j].wins}</td>`).join('')}
+    </tr>`).join('')}</tbody></table>
+    <p class="hint">Each cell: duels won against that opponent over the league seeds. Hover for W/D/L and score difference.</p>`;
 }
 
 // ---------- Version compare ----------
 function renderCompare() {
   const pair = VERSION_PAIRS[Number($('compare-pair').value) || 0];
+  const seedCount = Number($('compare-seeds').value);
   const opponents = REFERENCE_BOTS.filter((b) => !pair.x.id.startsWith(b.id) && !pair.y.id.startsWith(b.id)).slice(0, 3);
-  const seeds = Array.from({ length: 8 }, (_, i) => `compare-${i + 1}`);
+  const seeds = seedsNamed('compare', seedCount);
   const result = compareVersions(pair.x, pair.y, opponents, seeds);
-  const winnerName = result.totals.xScore === result.totals.yScore ? 'Dead even'
-    : result.totals.xScore > result.totals.yScore ? `${pair.x.name} scores more` : `${pair.y.name} scores more`;
+  const duelsEach = opponents.length * seedCount;
+  const avgX = result.totals.xScore / duelsEach;
+  const avgY = result.totals.yScore / duelsEach;
+  const delta = avgY - avgX;
+  const winnerName = Math.abs(delta) < 0.05 ? 'Dead even'
+    : delta > 0 ? `${pair.y.name} is the upgrade (+${delta.toFixed(1)} pts/duel)`
+    : `${pair.x.name} still scores more (${delta.toFixed(1)} pts/duel)`;
   const changed = result.perOpponent.flatMap((row) =>
     row.changedOrders.map((c) => ({ ...c, opponent: row.opponent.name })));
+  const maxAvg = Math.max(avgX, avgY, 1);
+  const versionCard = (v, total, wins, avg) => `
+    <div class="version-card" style="--bot:${v.color}"><h3>${esc(v.glyph ?? '')} ${esc(v.name)}</h3>
+      <div class="big">${total}</div><div class="hint">total pts · ${wins} duel wins / ${duelsEach}</div>
+      <div class="avg-bar"><div class="avg-fill" style="width:${(avg / maxAvg) * 100}%"></div></div>
+      <div class="hint"><b>${avg.toFixed(1)}</b> avg pts per duel</div></div>`;
   $('compare-result').innerHTML = `
     <div class="compare-head">
-      <div class="version-card" style="--bot:${pair.x.color}"><h3>${esc(pair.x.name)}</h3>
-        <div class="big">${result.totals.xScore}</div><div class="hint">total pts · ${result.totals.xWins} duel wins</div></div>
-      <div class="compare-vs">VS<br><span class="hint">${esc(winnerName)}</span></div>
-      <div class="version-card" style="--bot:${pair.y.color}"><h3>${esc(pair.y.name)}</h3>
-        <div class="big">${result.totals.yScore}</div><div class="hint">total pts · ${result.totals.yWins} duel wins</div></div>
+      ${versionCard(pair.x, result.totals.xScore, result.totals.xWins, avgX)}
+      <div class="compare-vs">VS<br><span class="hint">${esc(winnerName)}<br>${seedCount} seeds × 3 opponents</span></div>
+      ${versionCard(pair.y, result.totals.yScore, result.totals.yWins, avgY)}
     </div>
-    <table class="league"><thead><tr><th>Opponent (8 seeds each)</th><th>${esc(pair.x.name)} pts</th><th>Opp vs X</th><th>${esc(pair.y.name)} pts</th><th>Opp vs Y</th><th>Δ (Y − X)</th></tr></thead>
+    <table class="league"><thead><tr><th>Opponent (${seedCount} seeds each)</th><th>${esc(pair.x.name)} pts</th><th>Opp vs X</th><th>X wins</th><th>${esc(pair.y.name)} pts</th><th>Opp vs Y</th><th>Y wins</th><th>Δ total (Y − X)</th><th>Δ / duel</th></tr></thead>
     <tbody>${result.perOpponent.map((row) => `<tr>
       <td><span class="league-bot" style="color:${row.opponent.color}">${esc(row.opponent.glyph ?? '')} ${esc(row.opponent.name)}</span></td>
-      <td>${row.xScore}</td><td>${row.oppVsX}</td><td>${row.yScore}</td><td>${row.oppVsY}</td>
-      <td><b>${row.yScore - row.xScore >= 0 ? '+' : ''}${row.yScore - row.xScore}</b></td></tr>`).join('')}
+      <td>${row.xScore}</td><td>${row.oppVsX}</td><td>${row.xWins}/${seedCount}</td>
+      <td>${row.yScore}</td><td>${row.oppVsY}</td><td>${row.yWins}/${seedCount}</td>
+      <td><b>${row.yScore - row.xScore >= 0 ? '+' : ''}${row.yScore - row.xScore}</b></td>
+      <td>${((row.yScore - row.xScore) / seedCount) >= 0 ? '+' : ''}${((row.yScore - row.xScore) / seedCount).toFixed(1)}</td></tr>`).join('')}
     </tbody></table>
     <div class="changed-list" style="margin-top:14px">
-      <h3>${result.totals.changed} orders where the bid or the winner changed</h3>
+      <h3>${result.totals.changed} orders where the bid or the winner changed (${(result.totals.changed / (duelsEach * 60) * 100).toFixed(1)}% of all orders)</h3>
       <table><thead><tr><th>Seed</th><th>Leg</th><th>Order</th><th>Size / ceiling</th><th>vs</th><th>${esc(pair.x.name)} bid → winner</th><th>${esc(pair.y.name)} bid → winner</th></tr></thead>
       <tbody>${changed.slice(0, 40).map((c) => `<tr>
         <td>${esc(c.seed)}</td><td>${c.leg}</td><td>#${c.index + 1}</td><td>${c.size}u / ${c.ceiling}</td><td>${esc(c.opponent)}</td>
@@ -278,32 +469,97 @@ function renderCompare() {
 }
 
 // ---------- Developer ----------
-function addCustomBot() {
+const EXAMPLE_BOTS = {
+  margin: `function bid(state) {
+  // Margin bot: only play fat orders, keep a third of the headroom.
+  const headroom = state.priceCeiling - state.cost;
+  if (headroom < 3) return null;
+  return state.cost + Math.ceil(headroom / 3);
+}`,
+  scarcity: `function bid(state) {
+  // Scarcity bot: price your remaining capacity per order left.
+  const headroom = state.priceCeiling - state.cost;
+  if (headroom < 1 || state.ownCapacity < state.orderSize) return null;
+  const perOrder = state.ownCapacity / Math.max(1, state.ordersLeft);
+  const share = perOrder < 0.8 ? 0.55 : perOrder < 1.4 ? 0.3 : 0.12;
+  return state.cost + Math.max(1, Math.round(headroom * share));
+}`,
+  sniper: `function bid(state) {
+  // Endgame sniper: quiet early, spend everything late.
+  const headroom = state.priceCeiling - state.cost;
+  if (headroom < 1) return null;
+  if (state.ordersLeft > 10) return headroom >= 9 ? state.cost + 5 : null;
+  return state.cost + 1;
+}`,
+};
+
+function compileCustomBot() {
   const name = $('custom-name').value.trim() || 'MyBot';
   const code = $('custom-code').value;
+  const factory = new Function(`${code}\nreturn bid;`);
+  const bidFn = factory();
+  return {
+    id: `custom-${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+    name, tagline: 'Your custom bot, added from the Developer screen.',
+    strategy: 'Custom bid(state) function from the Developer screen.',
+    weakness: 'Unknown until tested against the field.',
+    color: '#ffd166', glyph: '★', create: () => bidFn, bidFn,
+  };
+}
+
+function showValidation(result) {
+  const lines = [
+    ...result.problems.map((p) => `<div class="val-bad">✗ ${esc(p)}</div>`),
+    ...result.warnings.map((w) => `<div class="val-warn">⚠ ${esc(w)}</div>`),
+  ];
+  if (result.ok && !result.warnings.length) lines.push('<div class="val-good">✓ Valid: integer bids above cost, within ceiling, capacity respected on every probe.</div>');
+  else if (result.ok) lines.push('<div class="val-good">✓ Usable, with the warnings above.</div>');
+  $('custom-result').innerHTML = lines.join('');
+}
+
+function validateCustom() {
   try {
-    const factory = new Function(`${code}\nreturn bid;`);
-    const bidFn = factory();
-    if (typeof bidFn !== 'function') throw new Error('code must define function bid(state)');
-    const bot = {
-      id: `custom-${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
-      name, tagline: 'Your custom bot, added from the Developer screen.',
-      color: '#ffd166', glyph: '★', create: () => bidFn,
-    };
-    const existing = bots.findIndex((b) => b.id === bot.id);
-    if (existing >= 0) bots[existing] = bot; else bots.push(bot);
-    refreshPickers(bot.id);
-    $('custom-result').innerHTML = `<b>${esc(name)}</b> added and selected as Bot A. Head to the Arena and duel it.`;
+    const bot = compileCustomBot();
+    const result = validateCustomBotFunction(bot.bidFn);
+    showValidation(result);
+    return { bot, result };
   } catch (err) {
-    $('custom-result').textContent = `Could not add bot: ${err.message}`;
+    $('custom-result').innerHTML = `<div class="val-bad">✗ Could not compile: ${esc(err.message)}. Define function bid(state) { … } and return an integer or null.</div>`;
+    return null;
   }
+}
+
+function testCustom() {
+  const checked = validateCustom();
+  if (!checked || !checked.result.ok) return;
+  const rows = testCustomBotAgainstField(checked.bot, REFERENCE_BOTS, seedsNamed('devtest', 12));
+  const totalWins = rows.reduce((a, r) => a + r.wins, 0);
+  const totalPlayed = rows.reduce((a, r) => a + r.played, 0);
+  $('custom-test-result').innerHTML = `
+    <table class="league mini"><thead><tr><th>Opponent (12 seeds)</th><th>W</th><th>D</th><th>L</th><th>Your pts</th><th>Their pts</th></tr></thead>
+    <tbody>${rows.map((r) => `<tr>
+      <td><span class="league-bot" style="color:${r.opponent.color}">${esc(r.opponent.glyph ?? '')} ${esc(r.opponent.name)}</span></td>
+      <td>${r.wins}</td><td>${r.draws}</td><td>${r.losses}</td><td>${r.score}</td><td>${r.against}</td></tr>`).join('')}
+    </tbody></table>
+    <p class="hint"><b>${esc(checked.bot.name)}</b>: ${totalWins}/${totalPlayed} duel wins against the reference field. Add it to the arena to watch it play.</p>`;
+}
+
+function addCustomBot() {
+  const checked = validateCustom();
+  if (!checked || !checked.result.ok) return;
+  const { bot } = checked;
+  const existing = bots.findIndex((b) => b.id === bot.id);
+  if (existing >= 0) bots[existing] = bot; else bots.push(bot);
+  profileCache = null;
+  refreshPickers(bot.id);
+  $('custom-result').innerHTML += `<div class="val-good">★ <b>${esc(bot.name)}</b> added and selected as Bot A. Head to the Arena and duel it.</div>`;
 }
 
 function refreshPickers(selectA) {
   fillBotSelect($('arena-a'), selectA ?? $('arena-a').value ?? 'taktik');
-  fillBotSelect($('arena-b'), $('arena-b').value || 'sprint');
+  fillBotSelect($('arena-b'), $('arena-b').value || 'marge');
   fillBotSelect($('replay-a'), $('replay-a').value || 'taktik');
-  fillBotSelect($('replay-b'), $('replay-b').value || 'sprint');
+  fillBotSelect($('replay-b'), $('replay-b').value || 'marge');
 }
 
 // ---------- wiring ----------
@@ -317,20 +573,31 @@ function showScreen(name) {
 function init() {
   const params = new URLSearchParams(location.search);
   fillBotSelect($('arena-a'), params.get('a') || 'taktik');
-  fillBotSelect($('arena-b'), params.get('b') || 'sprint');
+  fillBotSelect($('arena-b'), params.get('b') || 'marge');
   fillBotSelect($('replay-a'), params.get('a') || 'taktik');
-  fillBotSelect($('replay-b'), params.get('b') || 'sprint');
+  fillBotSelect($('replay-b'), params.get('b') || 'marge');
   if (params.get('seed')) { $('arena-seed').value = params.get('seed'); $('replay-seed').value = params.get('seed'); }
   $('compare-pair').innerHTML = VERSION_PAIRS.map((p, i) => `<option value="${i}">${esc(p.label)}</option>`).join('');
 
   $('tabs').addEventListener('click', (e) => { if (e.target.dataset.screen) showScreen(e.target.dataset.screen); });
   $('arena-new').addEventListener('click', newDuel);
+  $('arena-random').addEventListener('click', () => {
+    $('arena-seed').value = `arena-${Math.floor(Math.random() * 100000)}`;
+    newDuel();
+  });
   $('arena-a').addEventListener('change', newDuel);
   $('arena-b').addEventListener('change', newDuel);
   $('btn-step').addEventListener('click', () => { stopPlay(); stepArena(); });
   $('btn-back').addEventListener('click', backArena);
   $('btn-play').addEventListener('click', togglePlay);
   $('speed').addEventListener('change', () => { if (arena.timer) { stopPlay(); togglePlay(); } });
+  document.addEventListener('keydown', (e) => {
+    if (e.target.matches('input, textarea, select')) return;
+    if (!$('screen-arena').classList.contains('active')) return;
+    if (e.key === ' ') { e.preventDefault(); togglePlay(); }
+    if (e.key === 'ArrowRight') { stopPlay(); stepArena(); }
+    if (e.key === 'ArrowLeft') backArena();
+  });
 
   $('replay-load').addEventListener('click', () => loadReplay());
   $('replay-slider').addEventListener('input', () => { replay.position = Number($('replay-slider').value); renderReplay(); });
@@ -343,11 +610,20 @@ function init() {
       : `✗ hash differs (#${again.hash} vs #${replay.log.hash}) — different bot code than the log was made with`;
   });
 
-  $('league-run').addEventListener('click', renderLeague);
-  $('league-seeds').addEventListener('change', renderLeague);
+  $('league-run').addEventListener('click', () => renderLeague());
+  $('league-seeds').addEventListener('change', () => renderLeague());
   $('compare-run').addEventListener('click', renderCompare);
   $('compare-pair').addEventListener('change', renderCompare);
+  $('compare-seeds').addEventListener('change', renderCompare);
   $('custom-add').addEventListener('click', addCustomBot);
+  $('custom-validate').addEventListener('click', validateCustom);
+  $('custom-test').addEventListener('click', testCustom);
+  document.querySelectorAll('[data-example]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      $('custom-code').value = EXAMPLE_BOTS[btn.dataset.example];
+      $('example-code').textContent = EXAMPLE_BOTS[btn.dataset.example];
+      validateCustom();
+    }));
 
   $('log-export').addEventListener('click', () => {
     $('log-json').value = JSON.stringify(arena.log, null, 2);
@@ -362,33 +638,49 @@ function init() {
     a.click();
     URL.revokeObjectURL(a.href);
   });
-  $('log-import').addEventListener('click', () => {
+  $('log-copy').addEventListener('click', async () => {
+    if (!$('log-json').value) $('log-export').click();
     try {
-      const log = JSON.parse($('log-json').value);
-      if (log.format !== 'botarena-duel/1' || !Array.isArray(log.legs)) throw new Error('not a botarena-duel/1 log');
-      const { hash, ...rest } = log;
-      const recomputed = logHash(rest);
-      loadReplay(log);
-      showScreen('replay');
-      $('log-result').textContent = recomputed === hash
-        ? `Imported and hash-verified (#${hash}). Open in Replay.`
-        : `Imported, but hash mismatch: log says #${hash}, content hashes to #${recomputed}. Treat with suspicion.`;
-    } catch (err) {
-      $('log-result').textContent = `Import failed: ${err.message}`;
+      await navigator.clipboard.writeText($('log-json').value);
+      $('log-result').textContent = 'Duel log JSON copied to clipboard.';
+    } catch {
+      $('log-json').select();
+      $('log-result').textContent = 'Clipboard unavailable; the JSON is selected, copy it manually.';
     }
+  });
+  $('log-import').addEventListener('click', () => {
+    let log;
+    try {
+      log = JSON.parse($('log-json').value);
+    } catch (err) {
+      $('log-result').innerHTML = `<div class="val-bad">✗ Not valid JSON: ${esc(err.message)}</div>`;
+      return;
+    }
+    const check = validateDuelLog(log);
+    if (!check.ok) {
+      $('log-result').innerHTML = `<div class="val-bad">✗ Import rejected — this log breaks the rules or was tampered with:</div>` +
+        check.errors.slice(0, 6).map((e) => `<div class="val-bad">· ${esc(e)}</div>`).join('');
+      return;
+    }
+    loadReplay(log);
+    showScreen('replay');
+    $('log-result').innerHTML = `<div class="val-good">✓ Imported and fully validated: every event follows the rules, hash #${esc(log.hash)} verified. Open in Replay.</div>`;
   });
 
   newDuel();
   loadReplay();
 
-  // Screenshot / deep-link presets: ?screen=replay&seed=x&a=taktik&b=sprint&at=17
+  // Screenshot / deep-link presets: ?screen=replay&seed=x&a=taktik&b=marge&at=43&bot=sniper
   const at = params.get('at');
   if (at !== null) {
     const pos = Math.max(0, Math.min(60, Number(at) || 0));
     arena.position = pos; arena.revealed = true; renderArena();
     replay.position = Math.min(59, pos); renderReplay();
   }
-  if (params.get('screen')) showScreen(params.get('screen'));
+  if (params.get('screen')) {
+    showScreen(params.get('screen'));
+    if (params.get('screen') === 'leaderboard' && params.get('bot')) renderLeague(params.get('bot'));
+  }
 }
 
 init();

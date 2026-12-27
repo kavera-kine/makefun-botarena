@@ -15,6 +15,8 @@ const clampBid = (bid, state) => {
 /** Sprint: bids just above cost to win volume before its capacity runs out. */
 export const sprintBot = {
   id: 'sprint',
+  strategy: 'Win volume at cost+1..3 before capacity runs dry.',
+  weakness: 'Strands points on fat orders and starves late.',
   name: 'Sprint',
   tagline: 'Bids a hair above cost, wins volume, burns capacity early.',
   color: '#ffb454',
@@ -35,6 +37,8 @@ export function makeMarge(marginShare) {
     id: `marge-${Math.round(marginShare * 100)}`,
     name: 'Marge',
     tagline: 'Holds out for margin, passes anything thin.',
+    strategy: 'Only bid when headroom is at least 3, keep a fixed share of it.',
+    weakness: 'Passes winnable thin orders; capacity can strand.',
     color: '#ff6b9d',
     glyph: '◆',
     create() {
@@ -58,6 +62,8 @@ export function makeTaktik(version) {
     id: `taktik-v${version}`,
     name: 'Taktik',
     tagline: 'Adapts to remaining capacity and orders left; spends down at the end.',
+    strategy: 'Price capacity scarcity: margin early, shade to cost in the endgame.',
+    weakness: 'Mid-field against patient margin bots.',
     color: '#4dd8ff',
     glyph: '◎',
     create() {
@@ -80,6 +86,8 @@ export const taktikBot = { ...makeTaktik(2), id: 'taktik' };
 /** Zufall-fix: seeded pseudo-random bids; same seed, same chaos, every replay. */
 export const zufallBot = {
   id: 'zufall-fix',
+  strategy: 'Seeded random share of headroom, 18% pass rate.',
+  weakness: 'No memory of scarcity; variance cuts both ways.',
   name: 'Zufall-fix',
   tagline: 'Seeded pseudo-random bids. Chaotic, but perfectly replayable.',
   color: '#b18cff',
@@ -99,6 +107,8 @@ export const zufallBot = {
 /** Vault: hoards capacity for big orders, ignores small fry. */
 export const vaultBot = {
   id: 'vault',
+  strategy: 'Hoard capacity for 4-5 unit orders, ignore small fry.',
+  weakness: 'Slow start; small-order profit leaks away.',
   name: 'Vault',
   tagline: 'Hoards capacity for the big orders, ignores small fry.',
   color: '#7ee787',
@@ -119,6 +129,8 @@ export const vaultBot = {
 /** Sniper: quiet early, then spends everything in the last ten orders. */
 export const sniperBot = {
   id: 'sniper',
+  strategy: 'Stay quiet, then bid cost+1 on everything in the last ten.',
+  weakness: 'If the late orders are thin, the hoard is wasted.',
   name: 'Sniper',
   tagline: 'Quiet early, then spends its whole capacity in the last ten orders.',
   color: '#ff7b72',
